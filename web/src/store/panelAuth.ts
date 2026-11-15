@@ -3,11 +3,10 @@
 //
 // The panel stores its auth state (apiBase +, only when "remember password"
 // is checked, managementKey) in localStorage under key "cli-proxy-auth", run
-// through a reversible XOR+base64 obfuscation (see the panel's
-// src/utils/encryption.ts). Because the panel and this plugin resource are
-// same-origin (both served by CPA), they share the SAME localStorage and the
-// SAME obfuscation key (host + userAgent are identical), so we can decode the
-// panel's stored blob here and skip a second login.
+// through reversible XOR+base64 obfuscation (see the panel's
+// src/utils/encryption.ts). The v2 format derives its key from the host.
+// Same-origin panel and plugin pages share storage and the host, so we can
+// reuse the saved login.
 //
 // SECURITY: This only reads the panel's already-persisted key; it never writes
 // the key to storage itself. The plugin's own "key in memory only" rule stands.
@@ -15,7 +14,7 @@
 // "cli-proxy-auth", so a malicious site embedding this plugin cannot read the
 // panel key. We additionally gate on window.self !== window.top (embedded only).
 
-const ENC_PREFIX = "enc::v1::";
+const ENC_PREFIX = "enc::v2::";
 const SECRET_SALT = "cli-proxy-api-webui::secure-storage";
 const STORAGE_KEY = "cli-proxy-auth";
 
@@ -23,8 +22,6 @@ export interface PanelAuth {
   apiBase: string;
   managementKey: string;
 }
-
-let cachedKeyBytes: Uint8Array | null = null;
 
 function encodeText(text: string): Uint8Array {
   return new TextEncoder().encode(text);
@@ -34,20 +31,13 @@ function decodeText(bytes: Uint8Array): string {
   return new TextDecoder().decode(bytes);
 }
 
-// Mirrors the panel's getKeyBytes(): `${SECRET_SALT}|${host}|${userAgent}`.
+// Match the panel's v2 key derivation, independent of the user agent.
 function getKeyBytes(): Uint8Array {
-  if (cachedKeyBytes) return cachedKeyBytes;
   try {
-    cachedKeyBytes = encodeText(`${SECRET_SALT}|${window.location.host}|${navigator.userAgent}`);
+    return encodeText(`${SECRET_SALT}|${window.location.host}`);
   } catch {
-    cachedKeyBytes = encodeText(SECRET_SALT);
+    return encodeText(SECRET_SALT);
   }
-  return cachedKeyBytes;
-}
-
-// Exposed for tests: clear the cached key so a changed host/userAgent is used.
-export function _resetKeyCache(): void {
-  cachedKeyBytes = null;
 }
 
 function xorBytes(data: Uint8Array, keyBytes: Uint8Array): Uint8Array {
@@ -81,9 +71,9 @@ export function obfuscateData(value: string): string {
   }
 }
 
-// Deobfuscation, identical to the panel's deobfuscateData().
+// Decode the dashboard's v2 storage format.
 export function deobfuscateData(payload: string): string {
-  if (!payload || !payload.startsWith(ENC_PREFIX)) return payload;
+  if (!payload.startsWith(ENC_PREFIX)) return payload;
   try {
     const encrypted = fromBase64(payload.slice(ENC_PREFIX.length));
     return decodeText(xorBytes(encrypted, getKeyBytes()));
