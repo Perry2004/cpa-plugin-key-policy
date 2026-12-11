@@ -106,18 +106,48 @@ func (c *PriceCatalog) Lookup(provider, model string) ModelPrice {
 	}
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	model = strings.ToLower(strings.TrimSpace(model))
-	if provider == "codex" {
+	switch provider {
+	case "codex":
 		provider = "openai"
-	}
-	if provider == "claude" {
+	case "claude":
 		provider = "anthropic"
+	case "antigravity", "gemini-cli", "aistudio", "google":
+		provider = "gemini"
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if p := c.snapshot.Models[provider+"/"+model]; p != nil {
+	lookup := func(name string) ModelPrice {
+		if p := c.snapshot.Models[provider+"/"+name]; p != nil {
+			return p
+		}
+		return c.snapshot.Models[name]
+	}
+	if p := lookup(model); p != nil {
 		return p
 	}
-	return c.snapshot.Models[model]
+	// CPA can append a thinking setting in parentheses after the model name.
+	if i := strings.LastIndexByte(model, '('); i > 0 && strings.HasSuffix(model, ")") {
+		model = model[:i]
+		if p := lookup(model); p != nil {
+			return p
+		}
+	}
+	// Keep the most specific priced variant when qualifiers are stacked.
+	for {
+		i := strings.LastIndexByte(model, '-')
+		if i <= 0 {
+			return nil
+		}
+		switch model[i+1:] {
+		case "xhigh", "high", "medium", "low", "max", "tiered", "sonar":
+			model = model[:i]
+		default:
+			return nil
+		}
+		if p := lookup(model); p != nil {
+			return p
+		}
+	}
 }
 func (p ModelPrice) rate(field string, context int64) *float64 {
 	return p.tierRate(field, context, "")

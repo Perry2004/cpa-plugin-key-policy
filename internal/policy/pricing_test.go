@@ -2,9 +2,11 @@ package policy
 
 import (
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,6 +18,59 @@ func testPrice(raw string) ModelPrice {
 	_ = json.Unmarshal([]byte(raw), &p)
 	return p
 }
+
+func TestCatalogLookupVariants(t *testing.T) {
+	models := map[string]ModelPrice{
+		"gemini/gemini-4-neon":     testPrice(`{"input_cost_per_token":1}`),
+		"gemini/gemini-4-argon":    testPrice(`{"input_cost_per_token":2}`),
+		"gemini/gemini-4-carbon":   testPrice(`{"input_cost_per_token":3}`),
+		"gemini/gemini-4-hydrogen": testPrice(`{"input_cost_per_token":4}`),
+		"gemini/foo":               testPrice(`{"input_cost_per_token":5}`),
+		"gemini/foo-high":          testPrice(`{"input_cost_per_token":6}`),
+		"foo-high":                 testPrice(`{"input_cost_per_token":7}`),
+		"foo-low":                  testPrice(`{"input_cost_per_token":8}`),
+		"foo-high(low)":            testPrice(`{"input_cost_per_token":9}`),
+	}
+	c := &PriceCatalog{snapshot: priceSnapshot{time.Now(), models}}
+	for _, tc := range []struct{ provider, model, want string }{
+		{"antigravity", "gemini-4-neon", "gemini/gemini-4-neon"},
+		{"antigravity", "gemini-4-neon-xhigh", "gemini/gemini-4-neon"},
+		{"antigravity", "gemini-4-neon-xhigh(high)", "gemini/gemini-4-neon"},
+		{"antigravity", "gemini-4-argon-high(medium)", "gemini/gemini-4-argon"},
+		{"antigravity", "gemini-4-carbon-high(low)", "gemini/gemini-4-carbon"},
+		{"antigravity", "gemini-4-hydrogen-tiered-xhigh", "gemini/gemini-4-hydrogen"},
+		{"antigravity", "gemini-4-hydrogen-sonar", "gemini/gemini-4-hydrogen"},
+		{"gemini-cli", "gemini-4-neon-medium", "gemini/gemini-4-neon"},
+		{"aistudio", "gemini-4-neon-low", "gemini/gemini-4-neon"},
+		{" GOOGLE ", " GEMINI-4-NEON-MAX ", "gemini/gemini-4-neon"},
+		{"gemini", "foo-high", "gemini/foo-high"},
+		{"gemini", "foo-low", "foo-low"},
+		{"gemini", "foo-high(low)", "foo-high(low)"},
+		{"gemini", "foo-high(medium)", "gemini/foo-high"},
+		{"gemini", "foo-high-max", "gemini/foo-high"},
+		{"gemini", "foo-low-xhigh", "foo-low"},
+		{"antigravity", "gemini-4-neon-preview-high", ""},
+	} {
+		t.Run(tc.provider+"/"+tc.model, func(t *testing.T) {
+			if got := c.Lookup(tc.provider, tc.model); !reflect.DeepEqual(got, models[tc.want]) {
+				t.Errorf("got %v; want catalog entry %q (%v)", got, tc.want, models[tc.want])
+			}
+		})
+	}
+}
+
+func TestAntigravityAutomaticCostWithCacheReads(t *testing.T) {
+	c := &PriceCatalog{snapshot: priceSnapshot{time.Now(), map[string]ModelPrice{
+		"gemini/gemini-4-neon": testPrice(`{"input_cost_per_token":0.000002,"output_cost_per_token":0.00001,"cache_read_input_token_cost":0.000001}`),
+	}}}
+	price := c.Lookup("antigravity", "gemini-4-neon-xhigh(high)")
+	cost, cacheCost, cache, input, known := price.Cost("antigravity", UsageDetail{InputTokens: 1000, OutputTokens: 100, CacheReadTokens: 400})
+	// 600 normal input + 400 cached input + 100 output.
+	if !known || math.Abs(cost-0.0026) > 1e-12 || math.Abs(cacheCost-0.0004) > 1e-12 || cache != 400 || input != 600 {
+		t.Fatalf("cost=%v cacheCost=%v cache=%d input=%d known=%v", cost, cacheCost, cache, input, known)
+	}
+}
+
 func TestAutomaticCost(t *testing.T) {
 	p := testPrice(`{"input_cost_per_token":0.000002,"output_cost_per_token":0.00001,"cache_read_input_token_cost":0,"cache_creation_input_token_cost":0.000003,"input_cost_per_token_priority":0.000004,"output_cost_per_token_priority":0.00002,"cache_read_input_token_cost_priority":0,"input_cost_per_token_above_272k_tokens":0.000004,"output_cost_per_token_above_272k_tokens":0.000015,"cache_read_input_token_cost_above_272k_tokens":0}`)
 	for _, tc := range []struct {
