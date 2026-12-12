@@ -21,7 +21,8 @@
 - `GET /antigravity-models` 根据启用的 Antigravity 密钥生成独立列表。存在推理档位时隐藏基础名称，基础名称仍可调用。
 - `PATCH /keys` 在请求体中传入 `id`。省略 `scopes` 保留原值，传入空数组则清除动态权限。只修改权限时省略 `models` 和 `aliases`。可将读取到的 `revision` 作为 `expected_revision` 提交。版本过期时返回 409，请重新读取。
 - `GET /keys/usage?id=…` 仅为有活动记录的动态模型标记 `dynamic`。
-- 启用动态权限时，执行请求必须在鉴权阶段提供唯一的模型名，可来自顶层 JSON、查询参数或 Gemini 操作路径。非空请求体必须是 JSON 对象。暂不支持多部分表单或未指定模型的握手。
+- 启用动态权限时，执行请求必须在鉴权阶段提供唯一的模型名，可来自顶层 JSON、查询参数或 Gemini 操作路径。非空请求体必须是 JSON 对象。暂不支持多部分表单。
+- `GET /v1/responses`（含 `/openai/v1/responses`）的 WebSocket 握手在请求体为空时可省略模型名。插件仍会校验查询参数中的 `model`、密钥状态、RPM 和用量限额。CPA 8.1.22 会在每轮路由前按该轮模型重新鉴权。
 
 ## 它能干什么
 

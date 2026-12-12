@@ -336,7 +336,7 @@ func (s *Store) AuthenticateWithResolver(method, path string, headers http.Heade
 		requested = ExtractRequestedModel(path, query, body)
 	} else {
 		var valid bool
-		requested, valid = scopedRequestModel(path, query, body)
+		requested, valid = scopedAuthModel(method, path, headers, query, body)
 		if !valid {
 			decision.Reason = "model_required"
 			return decision

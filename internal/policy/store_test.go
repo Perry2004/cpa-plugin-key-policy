@@ -2,6 +2,7 @@ package policy
 
 import (
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -37,6 +38,65 @@ func newTestStore(t *testing.T) (*Store, string) {
 		t.Fatal(err)
 	}
 	return store, plain
+}
+
+func TestScopedResponsesWebSocket(t *testing.T) {
+	inv, err := NewInventory([]Credential{{ID: "A", Provider: "codex", Models: []string{"ok"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const path = "/v1/responses"
+	for _, tc := range []struct {
+		name, method, path, upgrade, connection, body string
+		query                                         url.Values
+		reason                                        string
+	}{
+		{"handshake", "GET", path, "websocket", "upgrade", "", nil, "allowed"},
+		{"OpenAI", "GET", "/openai/v1/responses", "websocket", "upgrade", "", nil, "allowed"},
+		{"prefix and tokens", "get", "/proxy/v1/responses/", "h2c, WebSocket", "keep-alive, UpGrade", " \r\n", nil, "allowed"},
+		{"allowed query", "GET", path, "websocket", "upgrade", " ", url.Values{"model": {"ok"}}, "allowed"},
+		{"denied query", "GET", path, "websocket", "upgrade", "", url.Values{"model": {"other"}}, "model_not_allowed"},
+		{"blank query", "GET", path, "websocket", "upgrade", "", url.Values{"model": {""}}, "model_required"},
+		{"conflicting query", "GET", path, "websocket", "upgrade", "", url.Values{"model": {"ok", "other"}}, "model_required"},
+		{"POST upgrade", "POST", path, "websocket", "upgrade", "", nil, "model_required"},
+		{"plain GET", "GET", path, "", "", "", nil, "model_required"},
+		{"missing upgrade", "GET", path, "", "upgrade", "", nil, "model_required"},
+		{"missing connection", "GET", path, "websocket", "", "", nil, "model_required"},
+		{"partial upgrade", "GET", path, "websockets", "upgrade", "", nil, "model_required"},
+		{"partial connection", "GET", path, "websocket", "x-upgrade", "", nil, "model_required"},
+		{"nonempty", "GET", path, "websocket", "upgrade", "{}", nil, "model_required"},
+		{"body model", "GET", path, "websocket", "upgrade", `{"model":"ok"}`, nil, "model_required"},
+		{"chat upgrade", "GET", "/v1/chat/completions", "websocket", "upgrade", "", nil, "model_required"},
+		{"realtime", "GET", "/v1/realtime", "websocket", "upgrade", "", nil, "model_required"},
+		{"empty POST", "POST", path, "", "", "", nil, "model_required"},
+		{"chat POST", "POST", "/v1/chat/completions", "", "", "{}", nil, "model_required"},
+		{"malformed", "POST", path, "", "", "{", nil, "model_required"},
+		{"allowed POST", "POST", path, "", "", `{"model":"ok"}`, nil, "allowed"},
+		{"denied POST", "POST", path, "", "", `{"model":"other"}`, nil, "model_not_allowed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, plain := newTestStore(t)
+			key := store.Keys()[0]
+			key.Scopes = []KeyScope{{Provider: "codex"}}
+			if err := store.UpsertKey(key, false); err != nil {
+				t.Fatal(err)
+			}
+			h := http.Header{"Authorization": {"Bearer " + plain}}
+			if tc.upgrade != "" {
+				h.Add("Upgrade", tc.upgrade)
+			}
+			if tc.connection != "" {
+				h.Add("Connection", tc.connection)
+			}
+			d := store.AuthenticateWithResolver(tc.method, tc.path, h, tc.query, []byte(tc.body), inv.Resolve)
+			if !d.Known || d.Allowed != (tc.reason == "allowed") || d.Reason != tc.reason {
+				t.Fatalf("allowed=%t reason=%q, want %q", d.Allowed, d.Reason, tc.reason)
+			}
+			if d.Allowed && tc.method != "POST" && d.Requested != tc.query.Get("model") {
+				t.Fatalf("unexpected handshake model %q", d.Requested)
+			}
+		})
+	}
 }
 
 func TestStoreAuthenticateUnknownKeyFallsThrough(t *testing.T) {

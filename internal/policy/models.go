@@ -3,6 +3,7 @@ package policy
 import (
 	"bytes"
 	"encoding/json"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
@@ -141,6 +142,35 @@ func RewriteTopLevelModel(body []byte, model string) ([]byte, bool) {
 		return nil, false
 	}
 	return raw, true
+}
+
+func headerHasToken(headers http.Header, name, token string) bool {
+	for _, value := range headers.Values(name) {
+		for _, part := range strings.Split(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// CPA reauthenticates each Responses WebSocket turn as a POST. Only the
+// initial empty upgrade can omit the model. Validate any query model as usual.
+func scopedAuthModel(method, path string, headers http.Header, query url.Values, body []byte) (string, bool) {
+	if strings.EqualFold(method, http.MethodGet) &&
+		strings.HasSuffix(strings.TrimRight(strings.TrimSpace(path), "/"), "/v1/responses") &&
+		headerHasToken(headers, "Upgrade", "websocket") &&
+		headerHasToken(headers, "Connection", "upgrade") {
+		if len(bytes.TrimSpace(body)) != 0 {
+			return "", false
+		}
+		if !query.Has("model") {
+			return "", true
+		}
+		return scopedRequestModel(path, query, nil)
+	}
+	return scopedRequestModel(path, query, body)
 }
 
 // Scoped execution must identify one model. Nested tool arguments are not

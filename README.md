@@ -24,7 +24,9 @@ Under the plugin management base path, use these endpoints.
 - `PATCH /keys` takes the key `id` in the body. Omit `scopes` to keep current grants or send `[]` to clear them. Omit both `models` and `aliases` for a scope-only edit. Optionally send the original `revision` as `expected_revision`. Reload on HTTP 409.
 - `GET /keys/usage?id=…` marks active scoped history as `dynamic`. Unused dynamic grants have no usage row.
 
-Scoped execution needs one unambiguous model at authentication time, supplied by the top-level JSON field, query or Gemini action path. A nonempty body must be a JSON object. Multipart requests and model-less handshakes are unsupported.
+Scoped execution needs one unambiguous model at authentication time, supplied by the top-level JSON field, query or Gemini action path. A nonempty body must be a JSON object. Multipart requests are unsupported.
+
+An empty WebSocket upgrade on `GET /v1/responses` (including `/openai/v1/responses`) may omit the model. The plugin still checks any `model` query parameter, key status, RPM and usage limits. CPA 8.1.22 authenticates each turn again with its model before routing.
 
 ## What it does (human version)
 

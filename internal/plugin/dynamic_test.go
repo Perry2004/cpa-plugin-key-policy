@@ -108,6 +108,71 @@ func TestDynamicAuthRouteAndPatch(t *testing.T) {
 	}
 }
 
+func TestScopedWebSocketTurns(t *testing.T) {
+	a, h := configureScopes(t, `[{"provider":"codex","auth_id":"ABC"}]`)
+	upgrade := h.Clone()
+	upgrade.Add("Upgrade", "websocket")
+	upgrade.Add("Connection", "keep-alive")
+	upgrade.Add("Connection", "Upgrade")
+	req := FrontendAuthRequest{Method: "GET", Path: "/v1/responses", Headers: upgrade}
+	auth := dynamicCall[FrontendAuthResponse](t, a, MethodFrontendAuthAuthenticate, req)
+	if !auth.Authenticated || auth.Principal != "team-a" || auth.Metadata["requested_model"] != "" {
+		t.Fatal("expected a model-less handshake with the scoped principal")
+	}
+	// CPA authenticates each turn as a POST and derives caller_scope from
+	// the principal. Exercise correlation without the original headers.
+	for _, model := range []string{"gpt-5-codex", "other"} {
+		allowed := model == "gpt-5-codex"
+		turn := FrontendAuthRequest{Method: "POST", Path: req.Path, Headers: h, Body: []byte(`{"type":"response.create","model":"` + model + `"}`)}
+		got := dynamicCall[FrontendAuthResponse](t, a, MethodFrontendAuthAuthenticate, turn)
+		if got.Authenticated != allowed || (!allowed && got.DenyStatusCode != 403) || (allowed && got.Principal != auth.Principal) {
+			t.Fatalf("unexpected turn authentication for %s", model)
+		}
+		meta := map[string]any{"caller_scope": policy.CallerScope(auth.Principal), "requested_model": model}
+		route := dynamicCall[ModelRouteResponse](t, a, MethodModelRoute, ModelRouteRequest{Metadata: meta, RequestedModel: model, Stream: true})
+		if route.Handled != allowed || (allowed && (route.Target != "codex" || route.TargetModel != model)) {
+			t.Fatal(model, route)
+		}
+		pick := dynamicCall[SchedulerPickResponse](t, a, MethodSchedulerPick, SchedulerPickRequest{
+			Model: model, Options: SchedulerPickOptions{Metadata: meta},
+			Candidates: []SchedulerAuthCandidate{{ID: "def", Provider: "codex", Priority: 10}, {ID: "ABC", Provider: "codex"}},
+		})
+		if !pick.Handled || (allowed && pick.AuthID != "ABC") || (!allowed && (!pick.Reject || pick.RejectHTTPStatus != 403)) {
+			t.Fatal(model, pick)
+		}
+	}
+}
+
+func TestScopedWebSocketLimits(t *testing.T) {
+	for _, tc := range []struct{ setting, reason string }{
+		{`"enabled":false`, "key_disabled"},
+		{`"rpm":1`, "rpm_exceeded"},
+		{`"daily_limit_tokens":1`, "daily_tokens_exceeded"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			a, h := configureScopes(t, `[{"provider":"codex"}]`)
+			if resp := a.patchKey([]byte(`{"id":"team-a",` + tc.setting + `}`)); resp.StatusCode != 200 {
+				t.Fatal(resp.StatusCode)
+			}
+			h.Set("Upgrade", "websocket")
+			h.Set("Connection", "Upgrade")
+			req := FrontendAuthRequest{Method: "GET", Path: "/openai/v1/responses", Headers: h}
+			if tc.reason != "key_disabled" {
+				if !dynamicCall[FrontendAuthResponse](t, a, MethodFrontendAuthAuthenticate, req).Authenticated {
+					t.Fatal("initial handshake rejected")
+				}
+				dynamicCall[UsageHandleResponse](t, a, MethodUsageHandle, UsageHandleRequest{Provider: "codex", APIKey: "team-a", Model: "gpt-5-codex", Detail: UsageDetail{InputTokens: 2}})
+			}
+			if d := a.store.Authenticate(req.Method, req.Path, h, nil, nil); d.Allowed || d.Reason != tc.reason {
+				t.Fatalf("got %q, want %q", d.Reason, tc.reason)
+			}
+			if got := dynamicCall[FrontendAuthResponse](t, a, MethodFrontendAuthAuthenticate, req); got.Authenticated || got.DenyStatusCode != 403 {
+				t.Fatal("expected handshake denial")
+			}
+		})
+	}
+}
+
 func TestScopedScheduler(t *testing.T) {
 	for _, scope := range []string{`{"provider":"codex"}`, `{"provider":"codex","auth_id":"ABC"}`} {
 		a, h := configureScopes(t, "["+scope+"]")
