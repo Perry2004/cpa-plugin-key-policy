@@ -52,7 +52,20 @@ export interface UsageSummary {
   weekly_call_count?: number;
 }
 
+export interface KeyScope {
+  provider: string;
+  auth_id?: string;
+}
+
+export interface InventoryCredential {
+  id: string;
+  provider: string;
+  model_count: number;
+  models: string[];
+}
+
 export interface KeyPublic {
+  revision?: string;
   id: string;
   name: string;
   enabled: boolean;
@@ -60,6 +73,7 @@ export interface KeyPublic {
   rpm: number;
   models: ModelRule[];
   aliases?: KeyAliasRef[];
+  scopes?: KeyScope[];
   daily_limit_tokens?: number;
   weekly_limit_tokens?: number;
   daily_limit_usd: number;
@@ -72,6 +86,7 @@ export interface KeyPublic {
 }
 
 export interface KeyWriteRequest {
+  expected_revision?: string;
   id: string;
   name?: string;
   enabled?: boolean;
@@ -79,6 +94,7 @@ export interface KeyWriteRequest {
   rpm?: number;
   models?: ModelRule[];
   aliases?: KeyAliasRef[];
+  scopes?: KeyScope[];
   daily_limit_tokens?: number;
   weekly_limit_tokens?: number;
   daily_limit_usd?: number;
@@ -118,6 +134,7 @@ export interface UsageWindow {
 // with historical usage that are no longer in the key's config have
 // in_config=false (residuals).
 export interface AliasUsageEntry {
+  dynamic?: boolean;
   alias: string;
   provider?: string;
   target_model?: string;

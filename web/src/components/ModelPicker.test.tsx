@@ -17,7 +17,8 @@ interface FakeGroup {
   models: string[];
 }
 
-vi.mock("../api/models", () => ({
+vi.mock("../api/models", async (original) => ({
+  ...await original<typeof import("../api/models")>(),
   fetchCatalog: vi.fn(),
   formatTierLabel: (_t: (k: string) => string, group: string) => group,
   groupByCatalog: (catalog: { provider: string; model: string; group?: string }[]): FakeGroup[] => {
@@ -94,11 +95,9 @@ describe("ModelPicker empty-catalog guard", () => {
       await tick();
     });
 
-    // After load, it emits exactly the selected rule (alias = model name).
+    // After loading, keep the original selection and price overrides.
     expect(calls.length).toBe(1);
-    expect(calls[0]).toEqual([
-      { alias: "grok-composer-2.5-fast", provider: "xai", target_model: "grok-composer-2.5-fast" },
-    ]);
+    expect(calls[0]).toEqual(initial); // Include original price overrides.
   });
 });
 

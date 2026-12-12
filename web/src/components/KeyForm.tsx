@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
-import type { KeyPublic, ModelRule, AliasMapping } from "../types";
+import ScopePicker from "./ScopePicker";
+import type { KeyPublic, ModelRule, AliasMapping, KeyScope } from "../types";
 import ModelPicker from "./ModelPicker";
 import { getPriceTable, lookupPrice, formatPrice, type PriceTable } from "../store/modelPrices";
 import { fetchAliases } from "../api/mappings";
@@ -8,23 +9,25 @@ import { formatTierLabel } from "../api/models";
 import { useT } from "../i18n";
 
 export interface KeyFormValues {
+  revision?: string;
   id: string;
   name: string;
   enabled: boolean;
   rpm: number;
   models: ModelRule[];
+  scopes: KeyScope[];
   daily_limit_tokens: number;
   weekly_limit_tokens: number;
   daily_limit_usd: number;
   weekly_limit_usd: number;
   // Per-key override for GET /v1/models. CPA cannot filter the model list per
-  // downstream key, so the only plugin-enforceable choice is binary: 401 (hide
+  // downstream key, so the only plugin-enforceable choice is binary: 403 (hide
   // the list) or allow (client sees the full global list). Default false.
   allow_models_endpoint?: boolean;
 }
 
 interface Props {
-  initial?: KeyPublic;
+  initial?: KeyPublic | KeyFormValues;
   idReadOnly?: boolean;
   submitLabel: string;
   onSubmit: (v: KeyFormValues) => Promise<void>;
@@ -33,9 +36,7 @@ interface Props {
   error?: string;
   // route path for the standalone model-picker page (e.g. "/keys/new/models").
   // When set, the desktop form renders a chip box + "add model" button that
-  // navigates here with the current models as router state. The picker page
-  // navigates back with state.pickedModels, which the parent merges into
-  // `initial` before re-rendering this form.
+  // navigates with the complete draft so unsaved fields survive the round trip.
   pickPath?: string;
   // extra-danger button config for the footer (edit mode). When provided,
   // renders a danger-outline button on the far right of the footer.
@@ -43,9 +44,8 @@ interface Props {
   onDanger?: () => void;
 }
 
-function priceKey(m: { alias: string; group?: string }): string {
-  const g = (m.group ?? "").toLowerCase();
-  return (g ? g + "|" : "") + m.alias.toLowerCase();
+function priceKey(m: ModelRule): string {
+  return JSON.stringify([m.alias, m.provider, m.group ?? "", m.target_model]);
 }
 
 function parseNum(value: string): number {
@@ -65,6 +65,7 @@ export default function KeyForm({
   onDanger,
 }: Props) {
   const nav = useNavigate();
+  const [revision] = useState(initial?.revision);
   const [id, setId] = useState(initial?.id ?? "");
   const [name, setName] = useState(initial?.name ?? "");
   const [enabled, setEnabled] = useState(initial?.enabled ?? true);
@@ -76,6 +77,7 @@ export default function KeyForm({
   const [allowModels, setAllowModels] = useState<boolean>(initial?.allow_models_endpoint ?? false);
   const t = useT();
 
+  const [scopes, setScopes] = useState<KeyScope[]>(initial?.scopes ?? []);
   const [models, setModels] = useState<ModelRule[]>(initial?.models ?? []);
   const [busy, setBusy] = useState(false);
   const [localErr, setLocalErr] = useState("");
@@ -85,7 +87,7 @@ export default function KeyForm({
   // so the user can quickly include an alias's targets instead of picking
   // each provider+model+group individually from the catalog. Clicking a
   // global alias adds ALL its targets as ModelRules (so round-robin can rotate
-  // across them); the backend ups-server dedups by alias+provider+target_model
+  // across them); the server deduplicates targets by provider, group and model
   // so it reuses the existing global alias instead of creating a duplicate.
   const [globalAliases, setGlobalAliases] = useState<AliasMapping[]>([]);
   useEffect(() => {
@@ -150,6 +152,40 @@ export default function KeyForm({
 
   const handleModelsChange = useCallback((next: ModelRule[]) => setModels(next), []);
 
+  const draft: KeyFormValues = {
+    revision, id, name, enabled, rpm, models, scopes,
+    daily_limit_tokens: dailyTokens, weekly_limit_tokens: weeklyTokens,
+    daily_limit_usd: dailyLimit, weekly_limit_usd: weeklyLimit, allow_models_endpoint: allowModels,
+  };
+  // A key binds an entire alias, even when it expands to multiple price rows.
+  const bindings = new Map<string, ModelRule[]>();
+  for (const model of models) {
+    const key = model.alias.toLowerCase();
+    const rows = bindings.get(key) ?? [];
+    rows.push(model);
+    bindings.set(key, rows);
+  }
+  const chips = (
+    <div className="model-chips-box">
+      {!models.length && <span className="mc-empty">{t(scopes.length ? "scopes.noExplicit" : "keyForm.modelsEmpty")}</span>}
+      {[...bindings].map(([key, rows]) => {
+        const { alias, group } = rows[0];
+        const tier = group && group.toLowerCase() !== "supported" && rows.every(m => m.group === group);
+        return (
+          <span key={key} className="mc-chip">
+            {alias}{tier ? " · " + formatTierLabel(t, group) : ""}
+            {rows.length > 1 && " (" + rows.length + ")"}
+            <button type="button" className="mc-x" onClick={() => {
+              setModels(prev => prev.filter(m => m.alias.toLowerCase() !== key));
+            }} aria-label={t("keyForm.removeModel") + " " + alias}>×</button>
+          </span>
+        );
+      })}
+      {pickPath && <button type="button" className="mc-add" onClick={() => nav(pickPath, { state: { models, draft } })}>
+        + {t("keyForm.addModel")}
+      </button>}
+    </div>
+  );
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLocalErr("");
@@ -159,18 +195,7 @@ export default function KeyForm({
     }
     setBusy(true);
     try {
-      await onSubmit({
-        id: id.trim(),
-        name: name.trim(),
-        enabled,
-        rpm,
-        models,
-        daily_limit_tokens: dailyTokens,
-        weekly_limit_tokens: weeklyTokens,
-        daily_limit_usd: dailyLimit,
-        weekly_limit_usd: weeklyLimit,
-        allow_models_endpoint: allowModels,
-      });
+      await onSubmit({ ...draft, id: id.trim(), name: name.trim() });
     } catch (err) {
       const e = err as { response?: { data?: { error?: { message?: string } } }; message?: string };
       setLocalErr(e.response?.data?.error?.message ?? e.message ?? t("keyForm.submitFailed"));
@@ -190,7 +215,7 @@ export default function KeyForm({
       {["keyForm.colInput", "keyForm.colOutput", "keyForm.colCacheRead"].map((label,i)=><div className="form-row" key={label}><label>{t(label)}</label><span>{formatPrice(values[i])}</span></div>)}
       <span className="muted">LiteLLM · Automatic</span>
     </div>;
-    return <tr key={priceKey(m)+m.provider+m.target_model}>
+    return <tr key={priceKey(m)}>
       <td className="mono">{m.alias}<div className="muted">{m.target_model}</div></td>
       <td>{m.provider}</td><td>{m.group ? formatTierLabel(t,m.group) : "—"}</td>
       {values.map((v,i)=><td key={i}>{formatPrice(v)}</td>)}
@@ -320,20 +345,7 @@ export default function KeyForm({
           )}
           <div className="form-row" style={{ marginBottom: 12 }}>
             {pickPath ? (
-              <div className="model-chips-box">
-                {models.length === 0 && <span className="mc-empty">{t("keyForm.modelsEmpty")}</span>}
-                {models.map((m) => (
-                  <span key={priceKey(m)} className="mc-chip">
-                    {m.alias}{m.group ? " · " + formatTierLabel(t, m.group) : ""}
-                    <button type="button" className="mc-x" onClick={() => {
-                      setModels((prev) => prev.filter((x) => priceKey(x) !== priceKey(m)));
-                    }} aria-label={t("keyForm.removeModel")}>×</button>
-                  </span>
-                ))}
-                <button type="button" className="mc-add" onClick={() => nav(pickPath, { state: { models } })}>
-                  + {t("keyForm.addModel")}
-                </button>
-              </div>
+              chips
             ) : (
               <ModelPicker initial={initial?.models} onChange={handleModelsChange} />
             )}
@@ -488,20 +500,7 @@ export default function KeyForm({
       <div className="form-row">
         <label>{t("keyForm.modelsLabel")}</label>
         {pickPath ? (
-          <div className="model-chips-box">
-            {models.length === 0 && <span className="mc-empty">{t("keyForm.modelsEmpty")}</span>}
-            {models.map((m) => (
-              <span key={priceKey(m)} className="mc-chip">
-                {m.alias}{m.group ? " · " + m.group : ""}
-                <button type="button" className="mc-x" onClick={() => {
-                  setModels((prev) => prev.filter((x) => priceKey(x) !== priceKey(m)));
-                }} aria-label={t("keyForm.removeModel")}>×</button>
-              </span>
-            ))}
-            <button type="button" className="mc-add" onClick={() => nav(pickPath, { state: { models } })}>
-              + {t("keyForm.addModel")}
-            </button>
-          </div>
+          chips
         ) : (
           <ModelPicker initial={initial?.models} onChange={handleModelsChange} />
         )}
@@ -533,6 +532,7 @@ export default function KeyForm({
       )}
       </div>
 
+      <ScopePicker scopes={scopes} onChange={setScopes} />
       {(localErr || error) && <div className="error">{localErr || error}</div>}
 
       <div className="actions fp-foot">

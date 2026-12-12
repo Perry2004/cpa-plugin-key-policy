@@ -1,8 +1,29 @@
 import { useEffect, useMemo, useState } from "react";
-import { fetchCatalog, formatTierLabel, groupByCatalog } from "../api/models";
+import { modelKey, fetchCatalog, formatTierLabel, groupByCatalog } from "../api/models";
 import type { CatalogGroup } from "../api/models";
 import type { ModelRule } from "../types";
 import { useT } from "../i18n";
+
+// Keep original aliases, casing, prices and stale entries when returning
+// from either picker. Generate identity aliases only for new checkboxes.
+export function selectedRules(initial: ModelRule[], groups: CatalogGroup[], selected: Set<string>): ModelRule[] {
+  const added = new Set<string>();
+  const rules = initial.filter(r => {
+    const k = modelKey(r.provider, r.group, r.target_model);
+    added.add(k);
+    return selected.has(k);
+  });
+  for (const g of groups) {
+    for (const model of g.models) {
+      const k = modelKey(g.provider, g.group, model);
+      if (selected.has(k) && !added.has(k)) {
+        rules.push({ alias: model, provider: g.provider, target_model: model, ...(g.group && { group: g.group }) });
+        added.add(k);
+      }
+    }
+  }
+  return rules;
+}
 
 interface Props {
   // currently bound rules (for edit mode preselection)
@@ -24,7 +45,7 @@ export default function ModelPicker({ initial, onChange }: Props) {
   const [error, setError] = useState<string>("");
   const [query, setQuery] = useState("");
 
-  // Selection key: "provider|group|model" (all lowercased for dedupe matching).
+  // Each lowercased provider, group and model tuple is a distinct selection.
   // group is "" for non-tiered providers. A model selected under two tiers is
   // two independent keys — authorizing it under "team" does not also authorize
   // it under "free".
@@ -32,7 +53,7 @@ export default function ModelPicker({ initial, onChange }: Props) {
     const s = new Set<string>();
     for (const r of initial ?? []) {
       const g = (r.group ?? "").toLowerCase();
-      s.add(r.provider.toLowerCase() + "|" + g + "|" + r.target_model.toLowerCase());
+      s.add(modelKey(r.provider, g, r.target_model));
     }
     return s;
   });
@@ -75,40 +96,7 @@ export default function ModelPicker({ initial, onChange }: Props) {
   // the empty-groups emit is safe and preserves edit-mode prefill.
   useEffect(() => {
     if (groups.length === 0) return;
-    // Map every catalog (provider, group, model) that is currently selected.
-    const covered = new Set<string>();
-    const rules: ModelRule[] = [];
-    for (const g of groups) {
-      const gkey = (g.group ?? "").toLowerCase();
-      for (const m of g.models) {
-        const key = g.provider + "|" + gkey + "|" + m.toLowerCase();
-        covered.add(key);
-        if (selected.has(key)) {
-          const rule: ModelRule = { alias: m, provider: g.provider, target_model: m };
-          if (g.group) rule.group = g.group;
-          rules.push(rule);
-        }
-      }
-    }
-    // Preserve selected entries the catalog no longer covers. This matters for
-    // editing a key created before tier grouping shipped: its codex rows have
-    // group="" but the new catalog lists codex only under tier subgroups, so
-    // the "codex||model" selection key wouldn't match any checkbox. Without
-    // this pass the row would be silently dropped on save, losing the model
-    // from the key. Re-emitting the stale entry keeps it (as legacy "any auth
-    // for the provider" — the plugin Scheduler defers when group is empty), so
-    // upgrading never degrades an existing key. The user can re-pick it under a
-    // tier to opt into isolation.
-    for (const key of selected) {
-      if (covered.has(key)) continue;
-      const [provider, group, ...rest] = key.split("|");
-      const model = rest.join("|");
-      if (!provider || !model) continue;
-      const rule: ModelRule = { alias: model, provider, target_model: model };
-      if (group) rule.group = group;
-      rules.push(rule);
-    }
-    onChange(rules);
+    onChange(selectedRules(initial ?? [], groups, selected));
   }, [selected, groups, onChange]);
 
   const filtered = useMemo(() => {
@@ -126,7 +114,7 @@ export default function ModelPicker({ initial, onChange }: Props) {
   }, [groups, query]);
 
   const keyOf = (g: CatalogGroup, model: string) =>
-    g.provider + "|" + (g.group ?? "").toLowerCase() + "|" + model.toLowerCase();
+    modelKey(g.provider, g.group, model);
 
   const toggle = (g: CatalogGroup, model: string) => {
     const key = keyOf(g, model);
@@ -176,7 +164,7 @@ export default function ModelPicker({ initial, onChange }: Props) {
         const head = g.provider + (groupLabel ? " · " + groupLabel : "");
         const allSelected = g.models.every((m) => selected.has(keyOf(g, m)));
         return (
-          <div className="picker-group" key={head}>
+          <div className="picker-group" key={JSON.stringify([g.provider, g.group])}>
             <div className="pg-head">
               <span>{head}</span>
               <span className="pg-actions">

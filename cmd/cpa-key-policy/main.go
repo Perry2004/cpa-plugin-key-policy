@@ -5,6 +5,7 @@ package main
 /*
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 typedef struct {
 	void* ptr;
@@ -32,6 +33,15 @@ typedef struct {
 	cliproxy_plugin_shutdown_fn shutdown;
 } cliproxy_plugin_api;
 
+// The API table supplied to init can be stack allocated. Retain its
+// fields by value, and use the host allocator for every returned buffer.
+static int read_models(cliproxy_host_api host, cliproxy_buffer *out) {
+ return host.call(host.host_ctx, "host.auth.models", (const uint8_t *)"{}", 2, out);
+}
+static void release_models(cliproxy_host_api host, cliproxy_buffer out) {
+ host.free_buffer(out.ptr, out.len);
+}
+
 extern int cliproxyPluginCall(char*, uint8_t*, size_t, cliproxy_buffer*);
 extern void cliproxyPluginFree(void*, size_t);
 extern void cliproxyPluginShutdown(void);
@@ -39,21 +49,63 @@ extern void cliproxyPluginShutdown(void);
 import "C"
 
 import (
+	"sync"
 	"unsafe"
 
 	"cpa-key-policy/internal/plugin"
 )
 
-var app = plugin.NewApp()
+const maxBuffer = 64 << 20
+
+// Calls take an instance lease under mu. Unpublish before waiting so that
+// neither lifecycle nor application locks are held across host callbacks.
+type instance struct {
+	app   *plugin.App
+	calls sync.WaitGroup
+}
+
+var mu sync.Mutex
+var current *instance
+
+func replace(next *instance) {
+	mu.Lock()
+	old := current
+	current = next
+	mu.Unlock()
+	if old != nil {
+		old.calls.Wait()
+		old.app.Shutdown()
+	}
+}
+
+func modelsCallback(host *C.cliproxy_host_api) plugin.HostModels {
+	if host == nil || uint32(host.abi_version) != plugin.ABIVersion || host.host_ctx == nil ||
+		host.call == nil || host.free_buffer == nil {
+		return nil
+	}
+	table := *host
+	return func() []byte {
+		var out C.cliproxy_buffer
+		rc := C.read_models(table, &out)
+		if out.ptr == nil {
+			return nil
+		}
+		defer C.release_models(table, out)
+		if rc != 0 || out.len == 0 || out.len > maxBuffer {
+			return nil
+		}
+		return C.GoBytes(out.ptr, C.int(out.len))
+	}
+}
 
 func main() {}
 
 //export cliproxy_plugin_init
 func cliproxy_plugin_init(host *C.cliproxy_host_api, api *C.cliproxy_plugin_api) C.int {
-	_ = host
 	if api == nil {
 		return 1
 	}
+	replace(&instance{app: plugin.NewAppWithHost(modelsCallback(host))})
 	api.abi_version = C.uint32_t(plugin.ABIVersion)
 	api.call = C.cliproxy_plugin_call_fn(C.cliproxyPluginCall)
 	api.free_buffer = C.cliproxy_plugin_free_fn(C.cliproxyPluginFree)
@@ -67,15 +119,29 @@ func cliproxyPluginCall(method *C.char, request *C.uint8_t, requestLen C.size_t,
 		response.ptr = nil
 		response.len = 0
 	}
-	if method == nil {
-		writeResponse(response, plugin.ErrorEnvelope("invalid_method", "method is required", 400))
+	if method == nil || C.strnlen(method, 256) == 256 {
+		writeResponse(response, plugin.ErrorEnvelope("invalid_method", "invalid method", 400))
 		return 1
 	}
+	if response == nil || requestLen > maxBuffer || (requestLen > 0 && request == nil) {
+		writeResponse(response, plugin.ErrorEnvelope("invalid_request", "invalid request buffer", 400))
+		return 1
+	}
+	mu.Lock()
+	active := current
+	if active != nil {
+		active.calls.Add(1)
+	}
+	mu.Unlock()
+	if active == nil {
+		return 1
+	}
+	defer active.calls.Done()
 	var requestBytes []byte
 	if request != nil && requestLen > 0 {
 		requestBytes = C.GoBytes(unsafe.Pointer(request), C.int(requestLen))
 	}
-	raw, err := app.HandleMethod(C.GoString(method), requestBytes)
+	raw, err := active.app.HandleMethod(C.GoString(method), requestBytes)
 	if err != nil {
 		writeResponse(response, plugin.ErrorEnvelope("plugin_error", err.Error(), 500))
 		return 1
@@ -93,7 +159,7 @@ func cliproxyPluginFree(ptr unsafe.Pointer, _ C.size_t) {
 
 //export cliproxyPluginShutdown
 func cliproxyPluginShutdown() {
-	app.Shutdown()
+	replace(nil)
 }
 
 func writeResponse(response *C.cliproxy_buffer, raw []byte) {

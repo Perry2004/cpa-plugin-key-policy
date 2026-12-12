@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useParams, useLocation } from "react-router-dom";
-import { fetchCatalog, formatTierLabel, groupByCatalog } from "../api/models";
+import { modelKey, fetchCatalog, formatTierLabel, groupByCatalog } from "../api/models";
 import type { CatalogGroup } from "../api/models";
+import ScopePicker from "../components/ScopePicker";
+import { selectedRules } from "../components/ModelPicker";
+import type { KeyFormValues } from "../components/KeyForm";
 import type { ModelRule, AliasTarget } from "../types";
 import { useT } from "../i18n";
 
-// Selection key: "provider|group|model" (all lowercased for dedupe matching).
 function keyOf(g: CatalogGroup, model: string): string {
-  return g.provider + "|" + (g.group ?? "").toLowerCase() + "|" + model.toLowerCase();
+  return modelKey(g.provider, g.group, model);
 }
 
 export default function ModelPick() {
@@ -24,6 +26,7 @@ export default function ModelPick() {
   // navigates here). Edit-mode keys pass their current models in too.
   const st = loc.state as {
     models?: ModelRule[];
+    draft?: KeyFormValues;
     currentTargets?: AliasTarget[];
     returnTo?: string;
     /** Full alias form draft — forwarded back so name/dispatch/prices survive. */
@@ -32,24 +35,18 @@ export default function ModelPick() {
   // Context-aware: if a `returnTo` route is supplied (e.g. from the alias
   // editor), we are picking targets for a global alias, not models for a key.
   const aliasMode = !!st?.returnTo;
-  const initialModels = st?.models ?? [];
   const initialTargets = st?.currentTargets ?? [];
+  // Preserve priority order and exact spelling even with an incomplete catalog.
+  const initialModels: ModelRule[] = aliasMode
+    ? initialTargets.map(target => ({ ...target, alias: target.target_model }))
+    : st?.models ?? [];
   const backTo = aliasMode
     ? st!.returnTo!
     : (id ? `/keys/${encodeURIComponent(id)}/edit` : "/keys/new");
   const draftAlias = st?.draftAlias;
 
   const [selected, setSelected] = useState<Set<string>>(() => {
-    const s = new Set<string>();
-    for (const r of initialModels) {
-      const g = (r.group ?? "").toLowerCase();
-      s.add(r.provider.toLowerCase() + "|" + g + "|" + r.target_model.toLowerCase());
-    }
-    for (const tg of initialTargets) {
-      const g = (tg.group ?? "").toLowerCase();
-      s.add(tg.provider.toLowerCase() + "|" + g + "|" + tg.target_model.toLowerCase());
-    }
-    return s;
+    return new Set(initialModels.map(r => modelKey(r.provider, r.group, r.target_model)));
   });
 
   useEffect(() => {
@@ -60,7 +57,6 @@ export default function ModelPick() {
       try {
         const selectedProviders = new Set<string>();
         for (const r of initialModels) selectedProviders.add(r.provider.toLowerCase());
-        for (const r of initialTargets) selectedProviders.add(r.provider.toLowerCase());
         const cat = await fetchCatalog(selectedProviders);
         if (!alive) return;
         setGroups(groupByCatalog(cat));
@@ -75,34 +71,8 @@ export default function ModelPick() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Build the ModelRule[] for the current selection. Includes stale entries
-  // the catalog no longer covers (legacy edit-mode rows), so upgrading never
-  // drops a model from an existing key.
-  const rules: ModelRule[] = useMemo(() => {
-    const covered = new Set<string>();
-    const out: ModelRule[] = [];
-    for (const g of groups) {
-      for (const m of g.models) {
-        const k = keyOf(g, m);
-        covered.add(k);
-        if (selected.has(k)) {
-          const rule: ModelRule = { alias: m, provider: g.provider, target_model: m };
-          if (g.group) rule.group = g.group;
-          out.push(rule);
-        }
-      }
-    }
-    for (const k of selected) {
-      if (covered.has(k)) continue;
-      const [provider, group, ...rest] = k.split("|");
-      const model = rest.join("|");
-      if (!provider || !model) continue;
-      const rule: ModelRule = { alias: model, provider, target_model: model };
-      if (group) rule.group = group;
-      out.push(rule);
-    }
-    return out;
-  }, [selected, groups]);
+  const [scopes, setScopes] = useState(st?.draft?.scopes ?? []);
+  const rules = selectedRules(initialModels, groups, selected);
 
   const filtered = useMemo(() => {
     if (!query.trim()) return groups;
@@ -150,7 +120,7 @@ export default function ModelPick() {
       });
       nav(backTo, { state: { pickedTargets: targets, draftAlias } });
     } else {
-      nav(backTo, { state: { pickedModels: rules } });
+      nav(backTo, { state: { draft: { ...st?.draft, models: rules, scopes } } });
     }
   };
 
@@ -166,7 +136,7 @@ export default function ModelPick() {
       });
       return;
     }
-    nav(backTo);
+    nav(backTo, { state: { draft: st?.draft } });
   };
 
   return (
@@ -178,6 +148,8 @@ export default function ModelPick() {
           {t("picker.done", { count: selected.size })}
         </button>
       </div>
+      {!aliasMode && <ScopePicker scopes={scopes} onChange={setScopes} />}
+      {!aliasMode && <strong>{t("scopes.static")}</strong>}
       <div className="mp-sub">{t("picker.selected", { count: selected.size })}</div>
       <div className="mp-search">
         <span className="mp-icon">⌕</span>
@@ -203,7 +175,7 @@ export default function ModelPick() {
             const head = g.provider + (groupLabel ? " · " + groupLabel : "");
             const allSelected = g.models.every((m) => selected.has(keyOf(g, m)));
             return (
-              <div className="picker-group" key={head}>
+              <div className="picker-group" key={JSON.stringify([g.provider, g.group])}>
                 <div className="pg-head">
                   <span>{head}</span>
                   <span className="pg-actions">

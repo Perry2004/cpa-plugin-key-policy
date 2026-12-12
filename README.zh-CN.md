@@ -13,6 +13,16 @@
 
 ---
 
+## v0.6.0 动态权限
+
+已在 CPA 8.1.22 上验证。密钥的 `scopes` 可包含提供商或指定凭证，例如 `[{"provider":"codex","auth_id":"example.json"}]`。省略 `auth_id` 将允许该提供商的所有当前和未来账号。凭证 ID 区分大小写。兼容通道建议使用清单中的完整名称。显式别名优先，只有显式目标支持 `group`。
+
+- 插件管理路径下的 `GET /inventory` 返回凭证及已注册模型。清单不可用或同名模型无法区分时，拒绝动态请求。
+- `GET /antigravity-models` 根据启用的 Antigravity 密钥生成独立列表。存在推理档位时隐藏基础名称，基础名称仍可调用。
+- `PATCH /keys` 在请求体中传入 `id`。省略 `scopes` 保留原值，传入空数组则清除动态权限。只修改权限时省略 `models` 和 `aliases`。可将读取到的 `revision` 作为 `expected_revision` 提交。版本过期时返回 409，请重新读取。
+- `GET /keys/usage?id=…` 仅为有活动记录的动态模型标记 `dynamic`。
+- 启用动态权限时，执行请求必须在鉴权阶段提供唯一的模型名，可来自顶层 JSON、查询参数或 Gemini 操作路径。非空请求体必须是 JSON 对象。暂不支持多部分表单或未指定模型的握手。
+
 ## 它能干什么
 
 1. **发钥匙** — 批量创建下游 key，每把绑定可用模型 / 别名。  
@@ -56,16 +66,16 @@ Key 可以**引用**别名，不必重复填目标。多目标别名会展开成
 | **内置档**（Codex `plan_type`、Antigravity `tier`） | 如「免费档 / Team」 | 裸名：`free`、`team`、`supported` |
 | **自定义归类** | 如 **「自定义 · vip」** | 带前缀：`classify:vip` |
 
-**运行时规则：** 映射里写了 group，调度就**只**在该组凭证里选文件。没有可用文件 → 直接失败（`auth_not_found`），**绝不**偷偷落到其他档。
+**运行时规则**　显式目标可绑定凭证组。授权范围内无可用凭证时，调度器返回 403。
 
 **调度：** 插件先保留可用凭证中 `Priority` 最高的一层，再按凭证的 `weight` 执行**平滑加权轮询**：
 
 - 权重来自 CPA 凭证配置，插件兼容候选的 `Weight`、`Attributes.weight` 和 `Metadata.weight`。
 - 未配置或无法解析时按 `1` 处理；非正数表示暂停接收新请求；最大按 `1000000` 处理。
-- 轮询状态按 `provider + model + group + Priority` 全局共享，所有 `cpa_…` key 共用同一分配比例。group 为空时，CPA 为该 provider/model 提供的全部候选凭证形成一个全局池。
+- 仅授权候选池相同的请求共享轮询计数。
 - 低 `Priority` 凭证仅在更高优先级凭证全部不可用或权重非正时参与。
-- CPA 未转发前端鉴权 group 元数据时（包括 CPA `7.2.140`），插件自有密钥仍会执行全局加权轮询，不再回退到 CPA 的 `routing.strategy`；CPA 原生密钥不受影响。
-- 设置 `global_weighted_round_robin: true` 后，即使 CPA 能转发 group，插件也会主动忽略它，并在当前 provider/model 的全部候选凭证中按 Weight 调度。
+- 动态授权要求宿主提供凭证清单和调度拒绝能力。
+- 全局加权轮询仍保留目标绑定的组和动态权限。
 
 **自定义归类**（网页 → 映射 → 凭证归类）：
 
@@ -135,8 +145,8 @@ plugins:
 说明：
 
 - 若已有 `state_file`，则以其中的 keys / 别名 / 归类 / 用量为准。
-- `global_weighted_round_robin: true` 会忽略别名目标选中的 group，把当前 provider/model 的所有候选凭证放入同一个全局权重池。默认为 `false`。
-- 开启该选项后，别名层的 group 仍会轮询，但不再限制最终凭证；分配比例只由 CPA 凭证页的 Weight 决定。
+- `global_weighted_round_robin: true` 在授权候选池中按 CPA 凭证权重轮询，默认关闭。
+- CPA 原生密钥仍使用宿主调度。
 - 日常请用**网页**或管理 API 建 key 和别名；YAML 种子数据主要用于首次启动。
 - 公开文档里不要写真实管理密钥、主机名或凭证内容。
 
@@ -225,14 +235,14 @@ curl -X POST "$CPA/v0/management/plugins/cpa-key-policy/aliases" \
 | 认识的 key + 允许的别名 | 鉴权通过 → 路由 → 可选 group 过滤 → 上游 |
 | 不允许的模型名 | 鉴权失败 |
 | 超 RPM / 额度 | 拒绝 |
-| 写了 group 但组内无可用凭证 | `auth_not_found` / 不可用（不串档） |
+| 显式组内无可用凭证 | 403 |
 | 不认识的 key | 插件放弃，CPA 可尝试原生 `api-keys` |
 | 非流式对话响应 | 顶层 `model` 改回别名 |
 | 流式 | v1 不改写 body |
 
 ### 主端口的 `/v1/models`
 
-每 key 的 `allow_models_endpoint` 是**开关**：拒绝（401）或看**全局完整列表**。主端口无法按插件 key 过滤列表。
+每把密钥的 `allow_models_endpoint` 控制主端口的完整全局列表。关闭时返回 403。
 
 
 ---

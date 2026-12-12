@@ -109,3 +109,14 @@ describe("locale store", () => {
     expect(isSupportedLocale("")).toBe(false);
   });
 });
+it("matches translation paths and interpolation variables in all locales", async () => {
+  const bundles = await Promise.all([
+    import("./locales/en.json"), import("./locales/ru.json"),
+    import("./locales/zh-CN.json"), import("./locales/zh-TW.json"),
+  ]);
+  function shape(value: unknown): unknown {
+    if (typeof value === "string") return (value.match(/\{\{\w+\}\}/g) ?? []).sort();
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([k,v]) => [k, shape(v)]));
+  }
+  for (const bundle of bundles.slice(1)) expect(shape(bundle.default)).toEqual(shape(bundles[0].default));
+});

@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
@@ -21,6 +22,7 @@ type Store struct {
 	statePath                string
 	keys                     map[string]*KeyConfig
 	keysByHash               map[string]*KeyConfig
+	keysByCaller             map[string]*KeyConfig
 	limiter                  *RateLimiter
 	usage                    *usageLedger
 	// flusher for periodically persisting the usage ledger to the state file.
@@ -243,7 +245,7 @@ func (s *Store) Enabled() bool {
 	return s.enabled
 }
 
-// GlobalWeightedRoundRobin 报告插件是否应忽略路由组，直接进入全局权重池。
+// GlobalWeightedRoundRobin enables balancing within the authorized pool.
 func (s *Store) GlobalWeightedRoundRobin() bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -293,6 +295,12 @@ func (s *Store) StatePath() string {
 }
 
 func (s *Store) Authenticate(method, path string, headers http.Header, query map[string][]string, body []byte) AuthDecision {
+	return s.AuthenticateWithResolver(method, path, headers, query, body, nil)
+}
+
+type ScopeResolver func([]KeyScope, string) (Resolution, bool)
+
+func (s *Store) AuthenticateWithResolver(method, path string, headers http.Header, query map[string][]string, body []byte, resolve ScopeResolver) AuthDecision {
 	rawKey := ExtractAPIKey(headers, query)
 	key, enabled := s.findBySecretWhenEnabled(rawKey)
 	if !enabled {
@@ -313,7 +321,7 @@ func (s *Store) Authenticate(method, path string, headers http.Header, query map
 	}
 	if decision.ModelList {
 		// Per-key override: a key with AllowModelsEndpoint=true may reach the
-		// global /v1/models list; otherwise it's 401. We still cannot filter the
+		// global /v1/models list; otherwise it is denied. We still cannot filter the
 		// list contents per key (CPA limitation above), only hide/show it.
 		if key.AllowModelsEndpoint {
 			decision.Allowed = true
@@ -323,14 +331,32 @@ func (s *Store) Authenticate(method, path string, headers http.Header, query map
 		decision.Reason = "models_endpoint_disabled"
 		return decision
 	}
-	requested := ExtractRequestedModel(path, query, body)
+	var requested string
+	if len(key.Scopes) == 0 {
+		requested = ExtractRequestedModel(path, query, body)
+	} else {
+		var valid bool
+		requested, valid = scopedRequestModel(path, query, body)
+		if !valid {
+			decision.Reason = "model_required"
+			return decision
+		}
+	}
 	decision.Requested = requested
+	dynamic := false
 	if requested != "" {
 		// Must use the same multi-target selection as Route (priority /
 		// round-robin), not ModelForAlias which always returns the first
 		// match. Otherwise metadata["group"] can pin the wrong tier while
 		// model.route forwards a different target.
 		rule, ok := s.resolveRuleForAlias(key, requested)
+		if !ok && len(key.Scopes) > 0 && resolve != nil {
+			if r, found := resolve(key.Scopes, requested); found {
+				dynamic = true
+				ok = true
+				rule = ModelRule{Alias: requested, Provider: r.Provider, TargetModel: r.Model}
+			}
+		}
 		if !ok {
 			decision.Reason = "model_not_allowed"
 			return decision
@@ -360,7 +386,7 @@ func (s *Store) Authenticate(method, path string, headers http.Header, query map
 	// Remember this request's selected target so Route reuses it (same group /
 	// provider / model). Only stash when the request is actually allowed — a
 	// rate/cost-limited request never reaches model.route.
-	if requested != "" {
+	if requested != "" && !dynamic {
 		s.rememberPick(key.ID, requested, decision.Rule)
 	}
 
@@ -390,10 +416,13 @@ func (s *Store) Authenticate(method, path string, headers http.Header, query map
 }
 
 func (s *Store) Route(headers http.Header, query map[string][]string, requested string) (ModelRule, string, bool) {
+	return s.RouteKey(s.findBySecret(ExtractAPIKey(headers, query)), requested)
+}
+
+func (s *Store) RouteKey(key *KeyConfig, requested string) (ModelRule, string, bool) {
 	if !s.Enabled() {
 		return ModelRule{}, "", false
 	}
-	key := s.findBySecret(ExtractAPIKey(headers, query))
 	if key == nil || !key.Enabled {
 		return ModelRule{}, "", false
 	}
@@ -618,7 +647,10 @@ func (s *Store) RecordUsage(apiKeyOrID, alias, model string, failed bool, detail
 	if resolved == "" {
 		return 0
 	}
-	rule, _ := key.ModelForAlias(resolved)
+	rule, explicit := key.ModelForAlias(resolved)
+	if explicit {
+		resolved = rule.Alias
+	}
 	quotaProvider := detail.Provider
 	if quotaProvider == "" {
 		quotaProvider = rule.Provider
@@ -629,7 +661,7 @@ func (s *Store) RecordUsage(apiKeyOrID, alias, model string, failed bool, detail
 	if catalog := s.PriceCatalog(); catalog != nil {
 		// Prefer the actual upstream model for multi-target aliases.
 		target := strings.TrimSpace(model)
-		if target == "" || strings.EqualFold(target, resolved) {
+		if target == "" || (explicit && strings.EqualFold(target, resolved)) {
 			target = rule.TargetModel
 		}
 		if target == "" {
@@ -668,6 +700,18 @@ func (s *Store) RecordUsage(apiKeyOrID, alias, model string, failed bool, detail
 			usageLedger.RecordCost(key.ID, resolved, cost, cacheCost, cache, input, max(0, detail.OutputTokens), calls, !known)
 		}
 		return cost
+	}
+
+	// A scoped model can still have billable usage when pricing is unavailable.
+	if !explicit && len(key.Scopes) > 0 && usageLedger != nil {
+		calls := int64(1)
+		if failed {
+			calls = 0
+		}
+		if !failed || detail.ConsumedTokens(quotaProvider) > 0 {
+			usageLedger.RecordCost(key.ID, resolved, 0, 0, 0, 0, 0, calls, true)
+		}
+		return 0
 	}
 
 	// Per-call billing: a fixed USD charge per SUCCESSFUL request, independent
@@ -796,12 +840,6 @@ func (s *Store) FindByAPIKey(raw string) *KeyConfig {
 	return s.findBySecret(raw)
 }
 
-// OwnsRequestKey 报告请求是否使用了当前已启用的插件密钥。
-func (s *Store) OwnsRequestKey(headers http.Header) bool {
-	key, enabled := s.findBySecretWhenEnabled(ExtractAPIKey(headers, nil))
-	return enabled && key != nil && key.Enabled
-}
-
 func (s *Store) findBySecret(raw string) *KeyConfig {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -818,6 +856,7 @@ func (s *Store) findBySecret(raw string) *KeyConfig {
 		return nil
 	}
 	copy := *key
+	copy.Scopes = append([]KeyScope(nil), key.Scopes...)
 	copy.Models = append([]ModelRule(nil), key.Models...)
 	copy.Aliases = append([]KeyAliasRef(nil), key.Aliases...)
 	return &copy
@@ -845,6 +884,7 @@ func (s *Store) findBySecretWhenEnabled(raw string) (*KeyConfig, bool) {
 		return nil, true
 	}
 	copy := *key
+	copy.Scopes = append([]KeyScope(nil), key.Scopes...)
 	copy.Models = append([]ModelRule(nil), key.Models...)
 	copy.Aliases = append([]KeyAliasRef(nil), key.Aliases...)
 	return &copy, true
@@ -876,9 +916,28 @@ func (s *Store) findByID(id string) *KeyConfig {
 		return nil
 	}
 	copy := *key
+	copy.Scopes = append([]KeyScope(nil), key.Scopes...)
 	copy.Models = append([]ModelRule(nil), key.Models...)
 	copy.Aliases = append([]KeyAliasRef(nil), key.Aliases...)
 	return &copy
+}
+
+func CallerScope(id string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte("cli-proxy-api:caller-scope:v1\x00"+strings.TrimSpace(id))))
+}
+
+func (s *Store) CallerKey(caller string) *KeyConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	k := s.keysByCaller[caller]
+	if !s.enabled || k == nil {
+		return nil
+	}
+	out := *k
+	out.Models = append([]ModelRule(nil), k.Models...)
+	out.Aliases = append([]KeyAliasRef(nil), k.Aliases...)
+	out.Scopes = append([]KeyScope(nil), k.Scopes...)
+	return &out
 }
 
 func (s *Store) rebuildKeysByHashLocked() {
@@ -888,6 +947,7 @@ func (s *Store) rebuildKeysByHashLocked() {
 	}
 	sort.Strings(ids)
 	byHash := make(map[string]*KeyConfig, len(ids))
+	s.keysByCaller = make(map[string]*KeyConfig, len(ids))
 	for _, id := range ids {
 		key := s.keys[id]
 		if key == nil {
@@ -899,6 +959,7 @@ func (s *Store) rebuildKeysByHashLocked() {
 		}
 		if _, exists := byHash[hash]; !exists {
 			byHash[hash] = key
+			s.keysByCaller[CallerScope(id)] = key
 		}
 	}
 	s.keysByHash = byHash
@@ -974,6 +1035,7 @@ func (s *Store) keysSnapshotLocked() []KeyConfig {
 	keys := make([]KeyConfig, 0, len(s.keys))
 	for _, key := range s.keys {
 		copy := *key
+		copy.Scopes = append([]KeyScope(nil), key.Scopes...)
 		copy.Models = append([]ModelRule(nil), key.Models...)
 		copy.Aliases = append([]KeyAliasRef(nil), key.Aliases...)
 		keys = append(keys, copy)
@@ -1027,12 +1089,31 @@ func (s *Store) updateAliasesLocked(aliases []AliasMapping) {
 }
 
 func (s *Store) UpsertKey(input KeyConfig, persist bool) error {
+	return s.writeKey(input, persist, false)
+}
+
+var ErrKeyChanged = errors.New("key changed during edit, reload and retry")
+
+// PatchKey rejects a read-modify-write that raced another management edit,
+// rotation, or deletion. In particular, it cannot silently resurrect a grant.
+func (s *Store) PatchKey(input KeyConfig) error {
+	return s.writeKey(input, true, true)
+}
+
+func (s *Store) writeKey(input KeyConfig, persist, patch bool) error {
 	s.updateMu.Lock()
 	defer s.updateMu.Unlock()
 	// Build a config that includes the store's current global alias table
 	// and classify rules, so normalizeConfig can validate the key's alias
 	// references and migrate any per-key Models into existing or new aliases.
 	s.mu.RLock()
+	if patch {
+		old := s.keys[input.ID]
+		if old == nil || !old.UpdatedAt.Equal(input.UpdatedAt) {
+			s.mu.RUnlock()
+			return ErrKeyChanged
+		}
+	}
 	existingAliases := s.aliasesSnapshotLocked()
 	existingRules := s.classifyRulesSnapshotLocked()
 	s.mu.RUnlock()
@@ -1057,20 +1138,33 @@ func (s *Store) UpsertKey(input KeyConfig, persist bool) error {
 		}
 		key.Models = resolveAliasRefsToModels(key.Aliases, aliasLookup)
 	}
+	// updateMu serializes mutations. Publish a grant only after the
+	// corresponding state write succeeds, without holding mu during I/O.
+	if persist {
+		keys := s.keysSnapshotLocked()
+		found := false
+		for i := range keys {
+			if keys[i].ID == key.ID {
+				keys[i] = key
+				found = true
+				break
+			}
+		}
+		if !found {
+			keys = append(keys, key)
+		}
+		path, usage := s.statePath, s.usageSnapshotLocked()
+		s.mu.Unlock()
+		if err := s.saveState(path, keys, usage, cfg.Aliases, cfg.ClassifyRules); err != nil {
+			return err
+		}
+		s.mu.Lock()
+	}
 	s.keys[key.ID] = &key
 	s.rebuildKeysByHashLocked()
 	s.clearPendingPicksForKeyLocked(key.ID)
-	// Update the store's global alias table if migration added new aliases.
 	s.updateAliasesLocked(cfg.Aliases)
-	keys := s.keysSnapshotLocked()
-	path := s.statePath
-	usage := s.usageSnapshotLocked()
-	aliases := s.aliasesSnapshotLocked()
-	rules := s.classifyRulesSnapshotLocked()
 	s.mu.Unlock()
-	if persist {
-		return s.saveState(path, keys, usage, aliases, rules)
-	}
 	return nil
 }
 
@@ -1129,6 +1223,7 @@ func (s *Store) RotateKey(id string) (string, KeyConfig, error) {
 	key.KeyPreview = PreviewKey(plain)
 	key.UpdatedAt = time.Now().UTC()
 	copy := *key
+	copy.Scopes = append([]KeyScope(nil), key.Scopes...)
 	copy.Models = append([]ModelRule(nil), key.Models...)
 	s.rebuildKeysByHashLocked()
 	s.clearPendingPicksForKeyLocked(id)

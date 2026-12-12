@@ -106,6 +106,7 @@ func (c *PriceCatalog) Lookup(provider, model string) ModelPrice {
 	}
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	model = strings.ToLower(strings.TrimSpace(model))
+	agClaude := provider == "antigravity" && strings.HasPrefix(model, "claude-")
 	switch provider {
 	case "codex":
 		provider = "openai"
@@ -117,10 +118,18 @@ func (c *PriceCatalog) Lookup(provider, model string) ModelPrice {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	lookup := func(name string) ModelPrice {
-		if p := c.snapshot.Models[provider+"/"+name]; p != nil {
+		if provider != "" {
+			if p := c.snapshot.Models[provider+"/"+name]; p != nil {
+				return p
+			}
+		}
+		if p := c.snapshot.Models[name]; p != nil {
 			return p
 		}
-		return c.snapshot.Models[name]
+		if agClaude {
+			return c.snapshot.Models["anthropic/"+name]
+		}
+		return nil
 	}
 	if p := lookup(model); p != nil {
 		return p

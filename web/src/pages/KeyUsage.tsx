@@ -195,6 +195,7 @@ export default function KeyUsage() {
                   <tr key={a.alias} className={a.in_config ? "" : "keyusage-residual"}>
                     <td>
                       <div className="mono">{a.alias}</div>
+                      {a.dynamic && <span className="scope-chip">{t("scopes.dynamic")}</span>}
                       {!a.in_config && <span className="keyusage-badge">{t("keyUsage.notInConfig")}</span>}
                     </td>
                     <td>
@@ -254,7 +255,7 @@ export default function KeyUsage() {
             return (
               <div key={a.alias} className={"br-row" + (a.in_config ? "" : " br-residual")}>
                 <div className="br-top">
-                  <span className="br-name">{a.alias}{!a.in_config && <span className="br-badge">!</span>}</span>
+                  <span className="br-name">{a.alias}{a.dynamic && <span className="scope-chip">{t("scopes.dynamic")}</span>}{!a.in_config && <span className="br-badge">!</span>}</span>
                   <span className="br-usd">{w.unpriced_requests && !usd ? "Unknown" : fmtUsd(usd, !!w.unpriced_requests)}</span>
                 </div>
                 <div className="br-bar"><span style={{ width: w2 + "%" }} /></div>

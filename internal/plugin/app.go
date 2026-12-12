@@ -8,26 +8,33 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"cpa-key-policy/internal/plugin/web"
 	"cpa-key-policy/internal/policy"
 )
 
 type App struct {
-	store         *policy.Store
-	classifyMu    sync.RWMutex
-	classifyCache map[string][]string
-	schedulerMu   sync.Mutex
-	schedulerRR   map[string]*smoothWeightedState
+	inventory          inventoryCache
+	store              *policy.Store
+	classifyMu         sync.RWMutex
+	classifyGeneration uint64
+	classifyCache      map[string][]string
+	schedulerMu        sync.Mutex
+	schedulerRR        map[string]*smoothWeightedState
 }
 
 const classifyCacheCapacity = 4096
 
 func NewApp() *App {
+	return NewAppWithHost(nil)
+}
+
+func NewAppWithHost(load HostModels) *App {
 	store := policy.NewStore()
-	_ = store.Configure(policy.DefaultConfig())
 	return &App{
 		store:         store,
+		inventory:     inventoryCache{load: load},
 		classifyCache: make(map[string][]string),
 		schedulerRR:   make(map[string]*smoothWeightedState),
 	}
@@ -98,7 +105,9 @@ func (a *App) configure(raw []byte) error {
 	}
 	_ = catalog.Refresh()
 	// Register the classify cache clear callback, then clear once for safety.
+	a.inventory.invalidate()
 	a.store.SetOnClassifyRulesChanged(func() {
+		a.inventory.invalidate()
 		a.clearClassifyCache()
 		a.clearSchedulerState()
 	})
@@ -110,6 +119,7 @@ func (a *App) configure(raw []byte) error {
 
 // Shutdown flushes usage. Host calls this on plugin unload.
 func (a *App) Shutdown() {
+	a.inventory.close()
 	a.store.StopUsageFlusher()
 }
 
@@ -124,7 +134,7 @@ func (a *App) registration() Registration {
 			ConfigFields: []ConfigField{
 				{Name: "enabled", Type: "boolean", Description: "Enable or disable this plugin without unloading it."},
 				{Name: "state_file", Type: "string", Description: "JSON state file used for key policy changes made through the Management API."},
-				{Name: "global_weighted_round_robin", Type: "boolean", Description: "忽略别名目标的 group，对当前 provider/model 的全部候选凭证执行全局加权轮询。"},
+				{Name: "global_weighted_round_robin", Type: "boolean", Description: "在授权范围内按凭证权重轮询，保留绑定分组和动态范围限制。"},
 				{Name: "keys", Type: "array", Description: "Initial downstream key policy list. State file wins after it exists."},
 			},
 		},
@@ -133,6 +143,7 @@ func (a *App) registration() Registration {
 			FrontendAuthProviderExclusive: false,
 			ModelRouter:                   true,
 			Scheduler:                     true,
+			SchedulerAcrossPriorities:     true,
 			ResponseInterceptor:           true,
 			UsagePlugin:                   true,
 			ManagementAPI:                 true,
@@ -145,7 +156,14 @@ func (a *App) authenticate(raw []byte) ([]byte, error) {
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
-	decision := a.store.Authenticate(req.Method, req.Path, req.Headers, req.Query, req.Body)
+	body := req.Body
+	if len(req.DecodedBody) > 0 {
+		body = req.DecodedBody
+	}
+	decision := a.store.AuthenticateWithResolver(req.Method, req.Path, req.Headers, req.Query, body, a.resolve)
+	if decision.Known && !decision.Allowed {
+		return OKEnvelope(FrontendAuthResponse{DenyStatusCode: 403, DenyMessage: "Request denied by key policy"})
+	}
 	if !decision.Known || !decision.Allowed {
 		return OKEnvelope(FrontendAuthResponse{Authenticated: false})
 	}
@@ -177,7 +195,16 @@ func (a *App) routeModel(raw []byte) ([]byte, error) {
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
-	rule, keyID, ok := a.store.Route(req.Headers, req.Query, req.RequestedModel)
+	key, conflict := a.requestKey(req.Headers, req.Query, req.Metadata)
+	if conflict || key == nil || !key.Enabled {
+		return OKEnvelope(ModelRouteResponse{})
+	}
+	rule, keyID, ok := a.store.RouteKey(key, req.RequestedModel)
+	if !ok && len(key.Scopes) > 0 {
+		if r, found := a.resolve(key.Scopes, req.RequestedModel); found {
+			return OKEnvelope(ModelRouteResponse{Handled: true, TargetKind: "provider", Target: r.Provider, TargetModel: r.Model, Reason: "cpa-key-policy:" + key.ID})
+		}
+	}
 	if !ok {
 		return OKEnvelope(ModelRouteResponse{Handled: false})
 	}
@@ -201,17 +228,14 @@ func (a *App) routeModel(raw []byte) ([]byte, error) {
 // ("model router returned unavailable provider") and fall back to the
 // native path, which fails for non-native alias names like "test1".
 //
-// We pick the key present in AvailableProviders, trying the bare name
-// first (for built-in providers like codex/claude/gemini) then the
-// openai-compatible- prefixed form. If neither matches we return the
-// bare name and let CPA's availability check skip us (the native path
-// still resolves true model names).
+// Preserve native IDs even when the native provider is offline. For a legacy
+// compatibility name, try the available bare name before its prefixed form.
 func resolveProviderKey(provider string, availableProviders []string) string {
 	p := strings.ToLower(strings.TrimSpace(provider))
 	if p == "" {
 		return p
 	}
-	if len(availableProviders) == 0 {
+	if !policy.CompatibilityName(p) || len(availableProviders) == 0 {
 		return p
 	}
 	for _, candidate := range []string{p, "openai-compatible-" + p} {
@@ -250,53 +274,40 @@ func (a *App) interceptResponse(raw []byte) ([]byte, error) {
 	return OKEnvelope(ResponseInterceptResponse{Body: body})
 }
 
-// pickScheduler 处理 scheduler.pick 调用。当路由规则指定 Group 时，
-// 只保留 Attributes 匹配该组的凭证；Group 为空时，在 CPA 提供的
-// 全部候选凭证中调度。这使未将前端鉴权元数据转发到调度器
-// 的宿主版本也能对插件密钥执行全局加权轮询。
-//
-// 调度器不会直接收到下游 ModelRule。新版宿主会将 authenticate 写入的
-// group 转发到 Options.Metadata["group"]，旧版宿主则通过请求头判断
-// 是否为插件自有密钥，并进入无组全局池。
-//
-// 候选过滤规则：
-//  1. Codex 的 Attributes["plan_type"] 或 Antigravity 的 Attributes["tier"]
-//     必须与 group 相同。
-//  2. "supported" 组匹配无法读取 plan_type 的 Codex 凭证，使未分档凭证
-//     不会被混入其他档位。
-//
-// 过滤后只保留最高优先级的一层，再按凭证权重执行平滑加权轮询。权重默认
-// 为 1，非正数表示不再接收新请求，过大的权重会被限制。状态按
-// provider/model/group/priority 全局共享，因此所有下游 cpa_* 密钥共用
-// 同一个分配序列，而不是各自重新开始轮询。
+// Restrict candidates before considering priority or weight. Legacy metadata-only
+// requests retain the old scheduler protocol when there is no matching policy.
 func (a *App) pickScheduler(raw []byte) ([]byte, error) {
 	var req SchedulerPickRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
 	}
+	key, conflict := a.requestKey(req.Options.Headers, nil, req.Options.Metadata)
+	if conflict || (key != nil && !key.Enabled) {
+		return rejectPick()
+	}
 	group := schedulerGroupFromMetadata(req.Options.Metadata)
-	globalMode := a.store.GlobalWeightedRoundRobin()
-	if globalMode {
-		if !a.store.OwnsRequestKey(http.Header(req.Options.Headers)) {
-			// 全局模式仅接管插件自有密钥，原生密钥仍由 CPA 调度。
-			return OKEnvelope(SchedulerPickResponse{Handled: false})
-		}
+	if a.store.GlobalWeightedRoundRobin() {
 		group = ""
-	} else if group == "" && !a.store.OwnsRequestKey(http.Header(req.Options.Headers)) {
-		// 无组兼容路径只能影响插件自己的密钥，原生密钥仍由 CPA 调度。
-		return OKEnvelope(SchedulerPickResponse{Handled: false})
 	}
-	if len(req.Candidates) == 0 {
-		return OKEnvelope(SchedulerPickResponse{Handled: false})
+	if key == nil && group == "" {
+		return OKEnvelope(SchedulerPickResponse{})
 	}
-
+	authorized := a.authorizedCandidates(key, req)
+	restricted := authorized != nil
+	if !restricted && len(req.Candidates) == 0 {
+		return OKEnvelope(SchedulerPickResponse{})
+	}
 	matched := make([]SchedulerAuthCandidate, 0, len(req.Candidates))
 	for _, cand := range req.Candidates {
-		// CPA has already checked expiry, authentication failures, and model
-		// cooldowns. Status is diagnostic and may still describe an old error.
+		if restricted && (cand.ID == "" || !authorized(cand)) {
+			continue
+		}
 		if group == "" || a.candidateMatchesGroup(cand, group) {
 			matched = append(matched, cand)
 		}
+	}
+	if len(matched) == 0 && restricted {
+		return rejectPick()
 	}
 	if len(matched) == 0 {
 		if group != "" {
@@ -323,9 +334,15 @@ func (a *App) pickScheduler(raw []byte) ([]byte, error) {
 		}
 	}
 	if len(weighted) == 0 {
+		if restricted {
+			return rejectPick()
+		}
 		return ErrorEnvelope("auth_not_found", "cpa-key-policy: matching credentials have no positive weight", http.StatusServiceUnavailable), nil
 	}
 
+	if restricted {
+		group = restrictedPool(group, weighted)
+	}
 	picked := a.pickSmoothWeighted(req, group, maxPriority, weighted)
 	return OKEnvelope(SchedulerPickResponse{Handled: true, AuthID: picked.ID})
 }
@@ -353,6 +370,7 @@ func (a *App) candidateGroups(cand SchedulerAuthCandidate) []string {
 	cacheKey := candidateClassifyCacheKey(cand)
 	// Check cache.
 	a.classifyMu.RLock()
+	generation := a.classifyGeneration
 	if cached, ok := a.classifyCache[cacheKey]; ok {
 		a.classifyMu.RUnlock()
 		return cached
@@ -383,6 +401,10 @@ func (a *App) candidateGroups(cand SchedulerAuthCandidate) []string {
 
 	// Cache the result.
 	a.classifyMu.Lock()
+	if generation != a.classifyGeneration {
+		a.classifyMu.Unlock()
+		return nil // fail closed on a concurrent policy change
+	}
 	if a.classifyCache == nil || len(a.classifyCache) >= classifyCacheCapacity {
 		a.classifyCache = make(map[string][]string)
 	}
@@ -393,6 +415,7 @@ func (a *App) candidateGroups(cand SchedulerAuthCandidate) []string {
 
 func (a *App) clearClassifyCache() {
 	a.classifyMu.Lock()
+	a.classifyGeneration++
 	a.classifyCache = make(map[string][]string)
 	a.classifyMu.Unlock()
 }
@@ -470,7 +493,7 @@ func schedulerGroupFromMetadata(meta map[string]any) string {
 	}
 }
 
-// finalized, already-parsed token record here after every request completes —
+// handleUsage receives a finalized, already-parsed token record after every request completes —
 // streaming and non-streaming alike. This is the billing path that covers
 // streaming (the host never invokes response.intercept_after on streams).
 // Fire-and-forget: we always return an empty success envelope regardless of
@@ -502,6 +525,8 @@ func (a *App) managementRegistration() ManagementRegistrationResponse {
 	base := "/plugins/" + PluginID
 	return ManagementRegistrationResponse{
 		Routes: []ManagementRoute{
+			{Method: http.MethodGet, Path: base + "/inventory", Description: "Redacted registered models per credential."},
+			{Method: http.MethodGet, Path: base + "/antigravity-models", Description: "Antigravity model discovery."},
 			{Method: http.MethodGet, Path: base + "/prices", Description: "Automatic LiteLLM model prices."},
 			{Method: http.MethodGet, Path: base + "/keys", Description: "List downstream CPA key policies."},
 			{Method: http.MethodPost, Path: base + "/keys", Description: "Create a downstream CPA key policy."},
@@ -546,6 +571,10 @@ func (a *App) handleManagement(raw []byte) ([]byte, error) {
 
 	base := "/v0/management/plugins/" + PluginID
 	switch {
+	case req.Method == http.MethodGet && path == base+"/inventory":
+		return OKEnvelope(a.inventoryResponse())
+	case req.Method == http.MethodGet && path == base+"/antigravity-models":
+		return OKEnvelope(a.antigravityModels())
 	case req.Method == http.MethodGet && path == base+"/prices":
 		var prices any = map[string]any{}
 		if catalog := a.store.PriceCatalog(); catalog != nil {
@@ -621,6 +650,8 @@ func (a *App) updateSchedulerSettings(body []byte) ManagementResponse {
 }
 
 type keyWriteRequest struct {
+	ExpectedRevision    *string              `json:"expected_revision,omitempty"`
+	Scopes              json.RawMessage      `json:"scopes"`
 	DailyLimitTokens    *int64               `json:"daily_limit_tokens,omitempty"`
 	WeeklyLimitTokens   *int64               `json:"weekly_limit_tokens,omitempty"`
 	ID                  string               `json:"id"`
@@ -636,6 +667,8 @@ type keyWriteRequest struct {
 }
 
 type publicKey struct {
+	Revision            string               `json:"revision"`
+	Scopes              []policy.KeyScope    `json:"scopes,omitempty"`
 	DailyLimitTokens    int64                `json:"daily_limit_tokens"`
 	WeeklyLimitTokens   int64                `json:"weekly_limit_tokens"`
 	ID                  string               `json:"id"`
@@ -688,7 +721,12 @@ func (a *App) createKey(body []byte) ManagementResponse {
 	if req.Name != nil && strings.TrimSpace(*req.Name) != "" {
 		name = strings.TrimSpace(*req.Name)
 	}
+	scopes, err := policy.DecodeScopes(req.Scopes)
+	if err != nil {
+		return jsonError(400, "invalid_policy", err.Error())
+	}
 	item := policy.KeyConfig{
+		Scopes:              scopes,
 		ID:                  req.ID,
 		Name:                name,
 		Enabled:             enabled,
@@ -706,6 +744,8 @@ func (a *App) createKey(body []byte) ManagementResponse {
 	if err := a.store.UpsertKey(item, true); err != nil {
 		return jsonError(http.StatusBadRequest, "invalid_policy", err.Error())
 	}
+	a.policyChanged()
+	item = a.canonicalKey(item)
 	bodyMap := map[string]any{
 		"key":       a.publicKeyFromConfig(item),
 		"plain_key": plain,
@@ -735,6 +775,9 @@ func (a *App) patchKey(body []byte) ManagementResponse {
 	if current == nil {
 		return jsonError(http.StatusNotFound, "not_found", "key not found")
 	}
+	if req.ExpectedRevision != nil && *req.ExpectedRevision != current.UpdatedAt.UTC().Format(time.RFC3339Nano) {
+		return jsonError(http.StatusConflict, "key_changed", policy.ErrKeyChanged.Error())
+	}
 	if req.Name != nil {
 		current.Name = strings.TrimSpace(*req.Name)
 	}
@@ -759,8 +802,18 @@ func (a *App) patchKey(body []byte) ManagementResponse {
 	if req.AllowModelsEndpoint != nil {
 		current.AllowModelsEndpoint = *req.AllowModelsEndpoint
 	}
-	if req.Models != nil {
-		current.Models = req.Models
+	// Models in GET /keys is derived. Never feed it back into migration
+	// unless the client explicitly submitted a legacy model edit.
+	current.Models = req.Models
+	if req.Models != nil && len(req.Models) == 0 && req.Aliases == nil && req.Scopes == nil {
+		current.Aliases = nil
+	}
+	scopes, err := policy.DecodeScopes(req.Scopes)
+	if err != nil {
+		return jsonError(400, "invalid_policy", err.Error())
+	}
+	if scopes != nil {
+		current.Scopes = scopes
 	}
 	if req.Aliases != nil {
 		current.Aliases = req.Aliases
@@ -773,16 +826,21 @@ func (a *App) patchKey(body []byte) ManagementResponse {
 		current.KeyHash = hash
 		current.KeyPreview = policy.PreviewKey(req.Key)
 	}
-	if err := a.store.UpsertKey(*current, true); err != nil {
+	if err := a.store.PatchKey(*current); err != nil {
+		if errors.Is(err, policy.ErrKeyChanged) {
+			return jsonError(http.StatusConflict, "key_changed", err.Error())
+		}
 		return jsonError(http.StatusBadRequest, "invalid_policy", err.Error())
 	}
-	return jsonResponse(http.StatusOK, map[string]any{"key": a.publicKeyFromConfig(*current)})
+	a.policyChanged()
+	return jsonResponse(http.StatusOK, map[string]any{"key": a.publicKeyFromConfig(a.canonicalKey(*current))})
 }
 
 func (a *App) deleteKey(id string) ManagementResponse {
 	if err := a.store.DeleteKey(id); err != nil {
 		return storeError(err)
 	}
+	a.policyChanged()
 	return jsonResponse(http.StatusOK, map[string]any{"deleted": true, "id": strings.TrimSpace(id)})
 }
 
@@ -817,6 +875,7 @@ func (a *App) keyUsage(id string) ManagementResponse {
 	if !ok {
 		return jsonError(http.StatusNotFound, "not_found", "key not found")
 	}
+	a.annotateDynamicUsage(key, aliases)
 	return jsonResponse(http.StatusOK, map[string]any{
 		"key_id":              key.ID,
 		"key_name":            key.Name,
@@ -866,6 +925,8 @@ func (a *App) publicKeys(keys []policy.KeyConfig) []publicKey {
 
 func (a *App) publicKeyFromConfig(key policy.KeyConfig) publicKey {
 	out := publicKey{
+		Revision:   key.UpdatedAt.UTC().Format(time.RFC3339Nano),
+		Scopes:     key.Scopes,
 		ID:         key.ID,
 		Name:       key.Name,
 		Enabled:    key.Enabled,
@@ -959,4 +1020,18 @@ func DebugEnvelope(raw []byte) string {
 		return env.Error.Message
 	}
 	return string(env.Result)
+}
+
+func (a *App) canonicalKey(key policy.KeyConfig) policy.KeyConfig {
+	for _, k := range a.store.Keys() {
+		if k.ID == key.ID {
+			return k
+		}
+	}
+	return key
+}
+
+func (a *App) policyChanged() {
+	a.inventory.invalidate()
+	a.clearSchedulerState()
 }

@@ -21,6 +21,10 @@ func testPrice(raw string) ModelPrice {
 
 func TestCatalogLookupVariants(t *testing.T) {
 	models := map[string]ModelPrice{
+		"anthropic/claude-example": testPrice(`{"input_cost_per_token":11}`),
+		"anthropic/claude-bare":    testPrice(`{"input_cost_per_token":12}`),
+		"claude-bare":              testPrice(`{"input_cost_per_token":13}`),
+		"/foo-high":                testPrice(`{"input_cost_per_token":14}`),
 		"gemini/gemini-4-neon":     testPrice(`{"input_cost_per_token":1}`),
 		"gemini/gemini-4-argon":    testPrice(`{"input_cost_per_token":2}`),
 		"gemini/gemini-4-carbon":   testPrice(`{"input_cost_per_token":3}`),
@@ -34,6 +38,10 @@ func TestCatalogLookupVariants(t *testing.T) {
 	c := &PriceCatalog{snapshot: priceSnapshot{time.Now(), models}}
 	for _, tc := range []struct{ provider, model, want string }{
 		{"antigravity", "gemini-4-neon", "gemini/gemini-4-neon"},
+		{"antigravity", "claude-example-high(low)", "anthropic/claude-example"},
+		{"antigravity", "claude-bare", "claude-bare"},
+		{"google", "claude-example", ""},
+		{"", "foo-high", "foo-high"},
 		{"antigravity", "gemini-4-neon-xhigh", "gemini/gemini-4-neon"},
 		{"antigravity", "gemini-4-neon-xhigh(high)", "gemini/gemini-4-neon"},
 		{"antigravity", "gemini-4-argon-high(medium)", "gemini/gemini-4-argon"},

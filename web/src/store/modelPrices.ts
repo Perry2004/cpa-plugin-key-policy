@@ -33,11 +33,40 @@ export function getPriceTable(): Promise<PriceTable | null> {
  cached={session,expires:Date.now()+60_000,request};
  return request;
 }
+const QUALIFIER_SUFFIXES = new Set(["xhigh", "high", "medium", "low", "max", "tiered", "sonar"]);
+
 export function lookupPrice(table: PriceTable | null, model: string, provider = ""): PriceRow | null {
-  model = model.trim().toLowerCase(); provider = provider.trim().toLowerCase();
-  if (provider === "codex") provider = "openai";
-  if (provider === "claude") provider = "anthropic";
-  return table?.get(provider + "/" + model) ?? table?.get(model) ?? null;
+  if (!table) return null;
+  let m = model.trim().toLowerCase();
+  let p = provider.trim().toLowerCase();
+  const agClaude = p === "antigravity" && m.startsWith("claude-");
+  if (p === "codex") p = "openai";
+  else if (p === "claude") p = "anthropic";
+  else if (p === "antigravity" || p === "gemini-cli" || p === "aistudio" || p === "google") p = "gemini";
+
+  const find = (name: string): PriceRow | null =>
+    (p ? table.get(p + "/" + name) : undefined) ?? table.get(name) ??
+    (agClaude ? table.get("anthropic/" + name) : undefined) ?? null;
+
+  const exact = find(m);
+  if (exact) return exact;
+
+  // Mirror backend pricing.go: strip CPA thinking suffix in parentheses.
+  const open = m.lastIndexOf("(");
+  if (open > 0 && m.endsWith(")")) {
+    m = m.slice(0, open);
+    const hit = find(m);
+    if (hit) return hit;
+  }
+
+  // Mirror backend pricing.go: strip stacked effort/variant qualifiers.
+  for (;;) {
+    const dash = m.lastIndexOf("-");
+    if (dash <= 0 || !QUALIFIER_SUFFIXES.has(m.slice(dash + 1))) return null;
+    m = m.slice(0, dash);
+    const hit = find(m);
+    if (hit) return hit;
+  }
 }
 export const formatPrice = (price: number | null | undefined): string =>
   price == null ? "Unknown" : "$" + price.toLocaleString("en-US", { maximumFractionDigits: 6 });

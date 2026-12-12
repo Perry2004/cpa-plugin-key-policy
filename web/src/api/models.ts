@@ -1,5 +1,5 @@
 import { apiClient, pluginPath } from "./client";
-import type { CatalogModel } from "../types";
+import type { CatalogModel, InventoryCredential, KeyScope } from "../types";
 
 /** Prefix applied to custom classify groups in catalog entries / ModelRule.group. */
 export const CLASSIFY_GROUP_PREFIX = "classify:";
@@ -74,11 +74,12 @@ interface RawEntry {
   group?: string;
 }
 
-// Collect (provider, [group], model) tuples from heterogeneous CPA responses.
-// Within a single (provider, group) bucket, duplicate models are de-duplicated
-// — same model supported by multiple same-tier auth files appears once. A model
-// supported by BOTH "free" and "team" tiers appears as two separate rows so the
-// user can authorize it under a specific tier (real isolation via Scheduler).
+// JSON encoding keeps tuple boundaries even if model or group names contain pipes.
+export function modelKey(provider: string, group: string | undefined, model: string): string {
+  return JSON.stringify([provider, group ?? "", model].map(value => value.toLowerCase()));
+}
+
+// Deduplicate models within each provider and credential group.
 export function normalizeCatalog(entries: RawEntry[]): CatalogModel[] {
   const seen = new Set<string>();
   const out: CatalogModel[] = [];
@@ -89,7 +90,7 @@ export function normalizeCatalog(entries: RawEntry[]): CatalogModel[] {
     for (const m of toStrings(e.models)) {
       const model = m.trim();
       if (!model) continue;
-      const key = provider + "" + group + "" + model.toLowerCase();
+      const key = modelKey(provider, group, model);
       if (seen.has(key)) continue;
       seen.add(key);
       const row: CatalogModel = { provider, model };
@@ -137,6 +138,12 @@ function toStrings(v: unknown): string[] {
 
 // --- CPA response adapters (best-effort, defensive) ---
 
+// These identities never fall back to a compatibility channel on the server.
+const nativeProviders = new Set<string>([
+  ...STATIC_CHANNELS, "gemini-cli", "google-ultra", "meta", "copilot", "devin",
+  "kimi-ai", "kimi.ai", "kimi.com",
+]);
+
 function fromOpenAICompat(payload: unknown): RawEntry[] {
   const root = payload as Record<string, unknown> | null;
   const list = root?.["openai-compatibility"];
@@ -150,7 +157,8 @@ function fromOpenAICompat(payload: unknown): RawEntry[] {
       (o?.["provider"] as string) ??
       (o?.["id"] as string) ??
       "openai-compat";
-    return { provider, models: o?.["models"] };
+    const name = provider.trim().toLowerCase();
+    return { provider: nativeProviders.has(name) ? "openai-compatible-" + name : provider, models: o?.["models"] };
   });
 }
 
@@ -320,10 +328,10 @@ export async function fetchCatalog(
   const selected = new Set<string>();
   for (const p of selectedProviders ?? []) selected.add(p.toLowerCase());
 
-  const safe = async <T>(p: Promise<{ data: T }>, apply: (d: T) => void) => {
+  const safe = async <T>(p: Promise<{ data: T }>, apply: (d: T) => void | Promise<void>) => {
     try {
       const { data } = await p;
-      apply(data);
+      await apply(data);
     } catch {
       /* skip unavailable source */
     }
@@ -432,7 +440,7 @@ export async function fetchCatalog(
   for (const ch of STATIC_CHANNELS) {
     await safe(
       c.get("/v0/management/model-definitions/" + ch),
-      (d) => entries.push(...fromModelDefinitions(ch, d)),
+      (d) => { entries.push(...fromModelDefinitions(ch, d)); },
     );
   }
 
@@ -463,7 +471,7 @@ export function groupByCatalog(catalog: CatalogModel[]): CatalogGroup[] {
   const map = new Map<string, CatalogGroup>();
   for (const c of catalog) {
     const group = c.group ?? "";
-    const key = c.provider + "\0" + group;
+    const key = JSON.stringify([c.provider, group]);
     let bucket = map.get(key);
     if (!bucket) {
       bucket = { provider: c.provider, models: [] };
@@ -476,4 +484,158 @@ export function groupByCatalog(catalog: CatalogModel[]): CatalogGroup[] {
     if (a.provider !== b.provider) return a.provider.localeCompare(b.provider);
     return (a.group ?? "").localeCompare(b.group ?? "");
   });
+}
+
+export interface ScopePreview {
+  credentials: InventoryCredential[];
+}
+
+export async function fetchScopePreview(): Promise<ScopePreview | null> {
+  const c = apiClient();
+  const { data } = await c.get<{ credentials: InventoryCredential[]; host_inventory_available: boolean }>(
+    pluginPath("/inventory"),
+  );
+  if (!data.host_inventory_available) return null;
+  return { credentials: data.credentials ?? [] };
+}
+
+export function scopeKey(scope: KeyScope) {
+  return JSON.stringify([scope.provider, scope.auth_id ?? ""]);
+}
+
+const PROVIDER_LABELS: Record<string, string> = {
+  antigravity: "Antigravity",
+  codex: "Codex",
+  claude: "Claude",
+  gemini: "Gemini",
+  "gemini-cli": "Gemini CLI",
+  vertex: "Vertex",
+  aistudio: "AI Studio",
+  kimi: "Kimi",
+  xai: "xAI",
+  openrouter: "OpenRouter",
+};
+
+export function formatProviderName(provider: string): string {
+  const norm = provider.trim().toLowerCase();
+  if (!norm) return provider;
+  if (Object.prototype.hasOwnProperty.call(PROVIDER_LABELS, norm)) return PROVIDER_LABELS[norm];
+  if (norm.startsWith("openai-compatible-")) {
+    const rest = norm.slice("openai-compatible-".length);
+    if (nativeProviders.has(rest)) return norm;
+    if (Object.prototype.hasOwnProperty.call(PROVIDER_LABELS, rest)) return PROVIDER_LABELS[rest];
+    return rest ? rest.charAt(0).toUpperCase() + rest.slice(1) : provider;
+  }
+  return norm.charAt(0).toUpperCase() + norm.slice(1);
+}
+
+export function providerLabel(provider: string, others: string[]): string {
+  const label = formatProviderName(provider);
+  return others.some(p => p !== provider && formatProviderName(p) === label) ? provider : label;
+}
+
+export function formatCredentialLabel(provider: string, authId: string): string {
+  const raw = authId.trim();
+  if (!raw) return raw;
+
+  if (raw.startsWith("openai-compatibility:")) {
+    const parts = raw.split(":");
+    const name = parts[1] ?? "";
+    const suffix = parts.slice(2).join(":");
+    const provShort = provider.toLowerCase().replace(/^openai-compatible-/, "");
+    if (suffix) {
+      return name && name.toLowerCase() !== provShort ? `${name} · ${suffix}` : suffix;
+    }
+    return name || raw;
+  }
+
+  let cleaned = raw.replace(/\.json$/i, "");
+  const provPrefix = provider.toLowerCase() + "-";
+  if (cleaned.toLowerCase().startsWith(provPrefix)) {
+    cleaned = cleaned.slice(provPrefix.length);
+  }
+  const hashEmailTier = cleaned.match(/^[0-9a-f]{8}-([^/]+@[^/-]+(?:\.[^/-]+)*)-([a-z0-9]+)$/i);
+  if (hashEmailTier) {
+    return `${hashEmailTier[1]} (${hashEmailTier[2]})`;
+  }
+  const hashPrefix = cleaned.match(/^[0-9a-f]{8}-(.+)$/i);
+  if (hashPrefix) {
+    return hashPrefix[1];
+  }
+  return cleaned || raw;
+}
+
+export interface ScopeAccountOption {
+  scope: KeyScope;
+  authId: string;
+  models: Set<string>;
+  missing: boolean;
+}
+
+export interface ScopeProviderGroup {
+  provider: string;
+  scope: KeyScope;
+  models: Set<string>;
+  missing: boolean;
+  accounts: ScopeAccountOption[];
+}
+
+export function scopeGroups(preview: ScopePreview | null, selected: KeyScope[]): ScopeProviderGroup[] {
+  const groups = new Map<string, {
+    provider: string;
+    models: Set<string>;
+    missing: boolean;
+    accounts: Map<string, ScopeAccountOption>;
+  }>();
+
+  function ensureProvider(provider: string, missing = false) {
+    let g = groups.get(provider);
+    if (!g) {
+      g = { provider, models: new Set(), missing, accounts: new Map() };
+      groups.set(provider, g);
+    } else if (!missing) {
+      g.missing = false;
+    }
+    return g;
+  }
+
+  for (const c of preview?.credentials ?? []) {
+    const g = ensureProvider(c.provider, false);
+    for (const m of c.models) g.models.add(m);
+    let acct = g.accounts.get(c.id);
+    if (!acct) {
+      acct = {
+        scope: { provider: c.provider, auth_id: c.id },
+        authId: c.id,
+        models: new Set(),
+        missing: false,
+      };
+      g.accounts.set(c.id, acct);
+    }
+    for (const m of c.models) acct.models.add(m);
+  }
+
+  for (const s of selected) {
+    const g = ensureProvider(s.provider, !!preview);
+    if (s.auth_id) {
+      if (!g.accounts.has(s.auth_id)) {
+        g.accounts.set(s.auth_id, {
+          scope: { provider: s.provider, auth_id: s.auth_id },
+          authId: s.auth_id,
+          models: new Set(),
+          missing: !!preview,
+        });
+      }
+    }
+  }
+
+  return [...groups.values()]
+    .map((g) => ({
+      provider: g.provider,
+      scope: { provider: g.provider } as KeyScope,
+      models: g.models,
+      missing: g.missing,
+      accounts: [...g.accounts.values()].sort((a, b) => a.authId.localeCompare(b.authId)),
+    }))
+    .sort((a, b) => formatProviderName(a.provider).localeCompare(formatProviderName(b.provider)));
 }

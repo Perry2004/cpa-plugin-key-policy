@@ -2,7 +2,7 @@
 
 Downstream **API key policy** plugin for [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI).
 
-In plain words: you issue your own `cpa_…` keys to clients. Each key only sees the models you allow, can be rate-limited and budget-limited, and is routed to real CPA upstream providers (Codex, Claude, OpenAI-compat channels, etc.). CPA’s own `api-keys` can still exist for admin use — **do not put plugin-issued keys into `api-keys`**, or you bypass this plugin.
+Plugin keys limit which models clients can run and support rate and budget limits. Keep plugin-issued keys out of CPA’s native `api-keys` list.
 
 | | |
 |---|---|
@@ -12,6 +12,19 @@ In plain words: you issue your own `cpa_…` keys to clients. Each key only sees
 | **中文说明** | [README.zh-CN.md](./README.zh-CN.md) |
 
 ---
+
+## Dynamic access in v0.6.0
+
+Verified with CPA 8.1.22. Set a key’s `scopes` to a list of providers or credential pins such as `[{"provider":"codex","auth_id":"example.json"}]`. Omitting `auth_id` includes all current and future accounts of that provider. IDs are case sensitive. Use the full compatibility provider ID from inventory. Explicit aliases take precedence. Only explicit targets accept `group`.
+
+Under the plugin management base path, use these endpoints.
+
+- `GET /inventory` returns credentials and registered models. Dynamic requests fail closed on unavailable inventory or ambiguous providers.
+- `GET /antigravity-models` builds a separate discovery list for the enabled Antigravity key. Effort variants hide their bare picker entry while the registered bare ID remains callable.
+- `PATCH /keys` takes the key `id` in the body. Omit `scopes` to keep current grants or send `[]` to clear them. Omit both `models` and `aliases` for a scope-only edit. Optionally send the original `revision` as `expected_revision`. Reload on HTTP 409.
+- `GET /keys/usage?id=…` marks active scoped history as `dynamic`. Unused dynamic grants have no usage row.
+
+Scoped execution needs one unambiguous model at authentication time, supplied by the top-level JSON field, query or Gemini action path. A nonempty body must be a JSON object. Multipart requests and model-less handshakes are unsupported.
 
 ## What it does (human version)
 
@@ -64,16 +77,16 @@ Two sources of “which auth file may serve this request”:
 | **Built-in tier** (Codex `plan_type`, Antigravity `tier`) | e.g. Free tier / Team | bare name: `free`, `team`, `supported` |
 | **Custom classify rule** | e.g. **Custom · vip** | prefixed: `classify:vip` |
 
-**Runtime rule:** if a mapping sets a group, the plugin scheduler **only** picks auth files in that group. No match → hard failure (`auth_not_found`), never silently fall back to another tier.
+**Runtime rule**  Explicit target groups restrict eligible credentials. An empty restricted pool returns HTTP 403.
 
 **Scheduling:** the plugin keeps the highest available `Priority` tier, then applies **smooth weighted round-robin** using each credential's `weight`:
 
 - Weight is read from the CPA credential candidate's `Weight`, `Attributes.weight`, or `Metadata.weight` field.
 - Missing or invalid weight defaults to `1`; non-positive weight stops new requests; values are capped at `1000000`.
-- State is shared globally by `provider + model + group + Priority`, so all downstream `cpa_…` keys contribute to one distribution. An empty group is one global pool containing every candidate CPA offers for that provider/model.
+- Only identical authorized pools share weighted counters within a provider, model, group and priority.
 - Lower-priority credentials participate only when every higher-priority credential is unavailable or has non-positive weight.
-- When CPA does not propagate frontend-auth group metadata (including CPA `7.2.140`), plugin-owned keys still use global weighted round-robin instead of falling back to CPA's `routing.strategy`; native CPA keys remain untouched.
-- With `global_weighted_round_robin: true`, the plugin deliberately ignores group even when CPA propagates it, then schedules by Weight across every current provider/model candidate.
+- Dynamic access requires host inventory and scheduler rejection support.
+- Global weighting retains pinned target groups and dynamic scope restrictions.
 
 **Custom classification** (Web UI → Mapping → Credential Classification):
 
@@ -143,8 +156,8 @@ plugins:
 Notes:
 
 - If `state_file` exists, it is the source of truth for keys / aliases / classify rules / usage.
-- `global_weighted_round_robin: true` ignores the selected alias target group and places every current provider/model candidate in one global pool. Distribution then follows the Weight values on CPA's credential page. The default is `false`.
-- With this option enabled, alias-level group rotation no longer restricts the final credential. Native CPA keys remain unaffected.
+- `global_weighted_round_robin: true` balances by CPA credential weight within the authorized pool. The default is `false`.
+- Native CPA keys continue to use host scheduling.
 - Prefer creating keys and aliases in the **Web UI** or Management API; seed YAML `keys` is mainly for first boot.
 - Never commit real key hashes, management secrets, or live host URLs into public docs.
 
@@ -244,14 +257,14 @@ curl -X POST "$CPA/v0/management/plugins/cpa-key-policy/aliases" \
 | Known key + allowed alias | Auth OK → route → optional group filter → upstream |
 | Known key + unknown model | Auth rejected |
 | RPM / budget exceeded | Rejected |
-| Group set, no matching auth file | `auth_not_found` / unavailable (no cross-tier leak) |
+| Group set, no eligible credentials | HTTP 403 |
 | Unknown key | Plugin declines; CPA may try native `api-keys` |
 | Non-stream chat response | Top-level `model` rewritten to alias |
 | Stream | Body not rewritten (v1) |
 
 ### `/v1/models` on CPA main port
 
-Per-key `allow_models_endpoint`: **binary** — deny (401) or full global list. CPA cannot filter that list per plugin key on the main port.
+The per-key `allow_models_endpoint` flag permits the entire global list when enabled. Disabled keys and denied listings return HTTP 403.
 
 
 ---

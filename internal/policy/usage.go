@@ -2,6 +2,7 @@ package policy
 
 import (
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -42,10 +43,7 @@ func (l *usageLedger) loadFromState(usage map[string]*UsageState) {
 			continue
 		}
 		cp := *st
-		cp.ByAlias = make(map[string]AliasUsageWindows, len(st.ByAlias))
-		for k, v := range st.ByAlias {
-			cp.ByAlias[k] = v
-		}
+		cp.ByAlias = storedAliases(st.ByAlias, l.now())
 		l.entries[id] = &cp
 	}
 }
@@ -60,10 +58,7 @@ func (l *usageLedger) snapshot() map[string]*UsageState {
 			continue
 		}
 		cp := *st
-		cp.ByAlias = make(map[string]AliasUsageWindows, len(st.ByAlias))
-		for k, v := range st.ByAlias {
-			cp.ByAlias[k] = v
-		}
+		cp.ByAlias = storedAliases(st.ByAlias, l.now())
 		out[id] = &cp
 	}
 	return out
@@ -166,6 +161,7 @@ func (l *usageLedger) RecordCost(id, alias string, amount, cacheCost float64, ca
 		st.Weekly.OutputTokens += outputTokens
 	}
 
+	alias = ledgerAlias(alias)
 	aliasEntry := st.ByAlias[alias]
 	l.ensureAliasWindowLocked(&aliasEntry.Daily, true, now)
 	l.ensureAliasWindowLocked(&aliasEntry.Weekly, false, now)
@@ -203,6 +199,7 @@ func (l *usageLedger) RecordTokens(id, alias string, tokens int64) {
 	l.ensureWeeklyWindowLocked(st, now)
 	st.Daily.TotalTokens += tokens
 	st.Weekly.TotalTokens += tokens
+	alias = ledgerAlias(alias)
 	entry := st.ByAlias[alias]
 	l.ensureAliasWindowLocked(&entry.Daily, true, now)
 	l.ensureAliasWindowLocked(&entry.Weekly, false, now)
@@ -322,6 +319,7 @@ func (l *usageLedger) resetUsage(id string) {
 // config appear with InConfig=false. Daily/Weekly are the current (re-evaluated)
 // windows for that alias.
 type AliasUsageEntry struct {
+	Dynamic     bool        `json:"dynamic,omitempty"`
 	Alias       string      `json:"alias"`
 	Provider    string      `json:"provider,omitempty"`
 	TargetModel string      `json:"target_model,omitempty"`
@@ -345,7 +343,7 @@ func (l *usageLedger) AliasUsage(key KeyConfig) []AliasUsageEntry {
 
 	byAlias := make(map[string]AliasUsageEntry, len(key.Models))
 	for _, rule := range key.Models {
-		byAlias[rule.Alias] = AliasUsageEntry{
+		byAlias[ledgerAlias(rule.Alias)] = AliasUsageEntry{
 			Alias:       rule.Alias,
 			Provider:    rule.Provider,
 			TargetModel: rule.TargetModel,
@@ -356,13 +354,16 @@ func (l *usageLedger) AliasUsage(key KeyConfig) []AliasUsageEntry {
 	}
 
 	if st := l.entries[key.ID]; st != nil {
-		for alias, w := range st.ByAlias {
+		for alias, w := range mergedAliases(st.ByAlias, now) {
 			// Re-evaluate windows on a local copy so a stale weekly total resets
 			// for display without mutating the ledger.
 			l.ensureAliasWindowLocked(&w.Daily, true, now)
 			l.ensureAliasWindowLocked(&w.Weekly, false, now)
 			entry, ok := byAlias[alias]
 			if !ok {
+				if !windowHasActivity(w.Daily) && !windowHasActivity(w.Weekly) {
+					continue
+				}
 				entry = AliasUsageEntry{Alias: alias, InConfig: false}
 			}
 			entry.Daily = w.Daily
@@ -377,4 +378,84 @@ func (l *usageLedger) AliasUsage(key KeyConfig) []AliasUsageEntry {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Alias < out[j].Alias })
 	return out
+}
+
+func windowHasActivity(w UsageWindow) bool {
+	return w.TotalUSD > 0 || w.TotalTokens > 0 || w.InputTokens > 0 ||
+		w.OutputTokens > 0 || w.CacheReadTokens > 0 || w.CacheCostUSD > 0 ||
+		w.CallCount > 0 || w.UnpricedRequests > 0
+}
+
+func ledgerAlias(alias string) string { return strings.ToLower(strings.TrimSpace(alias)) }
+
+// Keep legacy case variants with different live weekly starts separate on disk.
+// No format change is needed. Once an older period expires they can coalesce.
+// New records always use the canonical lowercase spelling.
+func storedAliases(src map[string]AliasUsageWindows, now time.Time) map[string]AliasUsageWindows {
+	starts := make(map[string]time.Time)
+	separate := make(map[string]bool)
+	for name, w := range src {
+		start := w.Weekly.WindowStart
+		if start.IsZero() || now.Sub(start) >= weekWindow {
+			continue
+		}
+		k := ledgerAlias(name)
+		if prev, ok := starts[k]; ok && !prev.Equal(start) {
+			separate[k] = true
+		}
+		starts[k] = start
+	}
+	if len(separate) == 0 {
+		return mergedAliases(src, now)
+	}
+	out := make(map[string]AliasUsageWindows, len(src))
+	for name, w := range src {
+		if !separate[ledgerAlias(name)] {
+			out[name] = w
+		}
+	}
+	out = mergedAliases(out, now)
+	for name, w := range src {
+		if separate[ledgerAlias(name)] {
+			out[name] = w
+		}
+	}
+	return out
+}
+
+// Merge case variants independently for each window, without changing the
+// authoritative key totals. Never bring an expired bucket back into a quota.
+// Weekly buckets can start at different times. Use the earliest active start.
+func mergedAliases(src map[string]AliasUsageWindows, now time.Time) map[string]AliasUsageWindows {
+	out := make(map[string]AliasUsageWindows, len(src))
+	for alias, w := range src {
+		k := ledgerAlias(alias)
+		prev, ok := out[k]
+		if ok {
+			w.Daily = mergeWindow(prev.Daily, w.Daily, now, true)
+			w.Weekly = mergeWindow(prev.Weekly, w.Weekly, now, false)
+		}
+		out[k] = w
+	}
+	return out
+}
+
+func mergeWindow(a, b UsageWindow, now time.Time, daily bool) UsageWindow {
+	if a.WindowStart.After(b.WindowStart) {
+		a, b = b, a
+	}
+	if !a.WindowStart.Equal(b.WindowStart) && ((daily && !sameDay(a.WindowStart, b.WindowStart)) ||
+		(!daily && (b.WindowStart.Sub(a.WindowStart) >= weekWindow ||
+			(now.Sub(a.WindowStart) >= weekWindow && now.Sub(b.WindowStart) < weekWindow)))) {
+		return b
+	}
+	a.TotalUSD += b.TotalUSD
+	a.TotalTokens += b.TotalTokens
+	a.InputTokens += b.InputTokens
+	a.OutputTokens += b.OutputTokens
+	a.CacheReadTokens += b.CacheReadTokens
+	a.CacheCostUSD += b.CacheCostUSD
+	a.CallCount += b.CallCount
+	a.UnpricedRequests += b.UnpricedRequests
+	return a
 }

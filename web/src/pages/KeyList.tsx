@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { listKeys, deleteKey, rotateKey, resetRPM } from "../api/keys";
+import { formatCredentialLabel, providerLabel } from "../api/models";
 import type { KeyPublic } from "../types";
 import PlainKeyModal from "../components/PlainKeyModal";
 import { useT } from "../i18n";
@@ -135,6 +136,8 @@ function KeyCard({
   const [revoking, setRevoking] = useState(false);
   const startX = useRef(0); const startY = useRef(0); const dragging = useRef(false); const horizontal = useRef(false); const moved = useRef(false);
 
+  const providers = (k.scopes ?? []).map(s => s.provider);
+  const accountLabels = (k.scopes ?? []).map(s => s.auth_id ? formatCredentialLabel(s.provider, s.auth_id) : "");
   const dollarWindows = (["daily", "weekly"] as const).map((window) => ({
     window,
     used: k.usage[`${window}_usd`],
@@ -221,9 +224,11 @@ function KeyCard({
         <span className="kc-chevron">›</span>
       </div>
       <div className="kc-preview">{k.key_preview}</div>
-      <div className="kc-meta">
-        <span>{uniqueAliases.length} {t("keys.mobile.modelsSuffix")}</span>
-      </div>
+      {(uniqueAliases.length > 0 || !k.scopes?.length) && (
+        <div className="kc-meta">
+          <span>{t("scopes.explicit", { count: uniqueAliases.length })}</span>
+        </div>
+      )}
       {dollarWindows.map(({ window, used, limit, unpriced }) => (
         <div key={window}>
           <div className="kc-meta">
@@ -248,6 +253,21 @@ function KeyCard({
           )}
         </div>;
       })}
+      {!!k.scopes?.length && (
+        <div className="scope-chips">
+          {k.scopes.map((s, i) => (
+            <span
+              className="scope-chip"
+              key={JSON.stringify(s)}
+              title={s.auth_id || s.provider}
+            >
+              {s.auth_id
+                ? `${providerLabel(s.provider, providers)} · ${accountLabels.indexOf(accountLabels[i]) === accountLabels.lastIndexOf(accountLabels[i]) ? accountLabels[i] : s.auth_id}`
+                : t("scopes.allOfProvider", { provider: providerLabel(s.provider, providers) })}
+            </span>
+          ))}
+        </div>
+      )}
       {shownChips.length > 0 && (
         <div className="kc-chips">
           {shownChips.map((a) => <span key={a} className="chip">{a}</span>)}

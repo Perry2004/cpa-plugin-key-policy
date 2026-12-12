@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate, useParams, useLocation } from "react-router-dom";
-import { listKeys, patchKey, rotateKey, resetRPM, deleteKey } from "../api/keys";
-import type { KeyPublic, ModelRule } from "../types";
-import KeyForm from "../components/KeyForm";
+import { staticSelection, listKeys, patchKey, rotateKey, resetRPM, deleteKey } from "../api/keys";
+import type { KeyPublic } from "../types";
+import KeyForm, { type KeyFormValues } from "../components/KeyForm";
 import PlainKeyModal from "../components/PlainKeyModal";
 import { MobileFormHeader, MobileTabBar } from "./KeyList";
 import { useT } from "../i18n";
@@ -35,15 +35,8 @@ export default function KeyEdit() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
-  // When the model-picker page returns, merge its selection into the loaded
-  // key's models, preserving everything else (id/name/limits/prices). The
-  // KeyForm price-map init keeps existing rows for aliases that survived.
-  const picked = (loc.state as { pickedModels?: ModelRule[] } | null)?.pickedModels;
-  const initial = useMemo<KeyPublic | null>(() => {
-    if (!key) return null;
-    if (!picked) return key;
-    return { ...key, models: picked };
-  }, [key, picked]);
+  const draft = (loc.state as { draft?: KeyFormValues } | null)?.draft;
+  const initial = key && draft?.id === key.id ? { ...key, ...draft } : key;
 
   if (loading) return <div className="muted">{t("keys.loading")}</div>;
   if (error || !key) return <div className="error">{error || t("edit.notFound")}</div>;
@@ -103,10 +96,12 @@ export default function KeyEdit() {
         onSubmit={async (v) => {
           await patchKey({
             id: v.id,
+            expected_revision: v.revision,
             name: v.name || undefined,
             enabled: v.enabled,
             rpm: v.rpm,
-            models: v.models,
+            scopes: v.scopes,
+            ...staticSelection(key, v.models),
             daily_limit_tokens: v.daily_limit_tokens,
             weekly_limit_tokens: v.weekly_limit_tokens,
             daily_limit_usd: v.daily_limit_usd,

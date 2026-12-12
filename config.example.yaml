@@ -1,4 +1,4 @@
-# Example CLIProxyAPI snippet for cpa-key-policy.
+# Example CLIProxyAPI snippet for cpa-key-policy v0.6.0 (CPA 8.1.22).
 # Replace placeholders. Do not commit real secrets or production hosts.
 
 plugins:
@@ -10,7 +10,7 @@ plugins:
       priority: 10
       # Runtime source of truth once created (keys, aliases, classify rules, usage).
       state_file: "cpa-key-policy-state.json"
-      # 开启后忽略别名目标的 group，使用 CPA 凭证权重进行全局加权轮询。
+      # Balance only eligible credentials. Explicit groups and scopes still apply.
       global_weighted_round_robin: false
 
       # Prefer creating keys/aliases/classify rules via Web UI or Management API.
@@ -22,7 +22,15 @@ plugins:
           key_hash: "sha256:replace-with-hash"
           key_preview: "cpa_abc...xyz"
           rpm: 60
-          # Either bind models directly…
+          # Optional dynamic grants. Use exact inventory IDs and omit group.
+          # A provider alone includes its current and future credentials.
+          # scopes:
+          #   - provider: antigravity
+          #   - provider: codex
+          #     auth_id: example.json
+          # The main /v1/models list is global when allowed, otherwise HTTP 403.
+          allow_models_endpoint: false
+          # Explicit aliases take precedence. Either bind models directly…
           models:
             - alias: "fast"
               provider: "codex"

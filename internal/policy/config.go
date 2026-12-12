@@ -30,6 +30,7 @@ type Config struct {
 }
 
 type KeyConfig struct {
+	Scopes     []KeyScope  `json:"scopes,omitempty" yaml:"scopes,omitempty"`
 	ID         string      `yaml:"id" json:"id"`
 	Name       string      `yaml:"name" json:"name"`
 	Enabled    bool        `yaml:"enabled" json:"enabled"`
@@ -46,10 +47,8 @@ type KeyConfig struct {
 	// AllowModelsEndpoint lets this key reach GET /v1/models. CPA has no way
 	// for a plugin to filter the model list per downstream key (OpenAIModels
 	// returns the global registry and never goes through an executor or
-	// response interceptor, and the access hook can only 401/allow — not
-	// rewrite the body). So the only per-key control we can enforce at the
-	// plugin layer is the binary choice: 401 (hide the list entirely) or
-	// allow (client sees the full global list). Default false = 401.
+	// response interceptor, and the access hook can only deny/allow — not
+	// rewrite the body). Default false hides the global list.
 	AllowModelsEndpoint bool `yaml:"allow_models_endpoint,omitempty" json:"allow_models_endpoint,omitempty"`
 	// Token quotas count consumed input and output tokens independently of pricing.
 	DailyLimitTokens  int64   `yaml:"daily_limit_tokens,omitempty" json:"daily_limit_tokens,omitempty"`
@@ -227,6 +226,7 @@ func (s *UsageState) UnmarshalJSON(raw []byte) error {
 			s.ByAlias[alias] = AliasUsageWindows{Daily: w}
 		}
 	}
+	s.ByAlias = storedAliases(s.ByAlias, time.Now())
 	return nil
 }
 
@@ -337,12 +337,7 @@ func migrateModelsToAliases(cfg *Config) {
 	for i := range cfg.Keys {
 		key := &cfg.Keys[i]
 		if len(key.Models) == 0 {
-			// No Models to migrate. Leave existing Aliases intact — this is the
-			// normal reload path where Models is a derived field (stripped from
-			// disk by SaveState and repopulated in memory by Configure). Only the
-			// PATCH path sends non-nil Models, and an explicit clear sends Models
-			// as an empty non-nil slice which still falls through to the
-			// reconciliation below and correctly drops all alias refs.
+			// PATCH reconciles explicit clears before calling normalizeConfig.
 			continue
 		}
 		// Build the set of alias names present in this key's Models — this is
@@ -439,6 +434,11 @@ func normalizeConfig(cfg *Config) error {
 	seen := map[string]struct{}{}
 	for i := range cfg.Keys {
 		key := &cfg.Keys[i]
+		scopes, err := normalizeScopes(key.Scopes)
+		if err != nil {
+			return fmt.Errorf("key %q: %w", key.ID, err)
+		}
+		key.Scopes = scopes
 		key.ID = strings.TrimSpace(key.ID)
 		key.Name = strings.TrimSpace(key.Name)
 		key.KeyHash = strings.TrimSpace(key.KeyHash)

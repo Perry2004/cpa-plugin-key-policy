@@ -42,6 +42,7 @@ func (a *App) upsertAlias(raw []byte) ManagementResponse {
 	if err := a.store.UpsertAlias(alias); err != nil {
 		return jsonError(http.StatusBadRequest, "validation_error", err.Error())
 	}
+	a.policyChanged()
 	return jsonResponse(http.StatusOK, map[string]any{"alias": alias})
 }
 
@@ -58,6 +59,7 @@ func (a *App) deleteAlias(raw []byte) ManagementResponse {
 	if err := a.store.DeleteAlias(req.Alias); err != nil {
 		return jsonError(http.StatusBadRequest, "delete_failed", err.Error())
 	}
+	a.policyChanged()
 	return jsonResponse(http.StatusOK, map[string]any{"deleted": true})
 }
 
@@ -103,6 +105,7 @@ func (a *App) deleteClassifyRule(raw []byte) ManagementResponse {
 	if err := a.store.DeleteClassifyRule(req.Name); err != nil {
 		return jsonError(http.StatusBadRequest, "delete_failed", err.Error())
 	}
+	a.policyChanged()
 	return jsonResponse(http.StatusOK, map[string]any{"deleted": true})
 }
 

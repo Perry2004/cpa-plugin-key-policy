@@ -25,8 +25,8 @@ const (
 	// before the host's built-in scheduler runs. We use it to honor a ModelRule's
 	// Group: when a downstream key pinned a tier (e.g. codex "team"), we filter
 	// candidates by their plan_type attribute so the request only ever lands on
-	// an auth file of that tier. Returning Handled=false falls back to the host
-	// scheduler, so providers without a tier concept behave as before.
+	// an auth file of that tier. Restricted pools explicitly reject if empty.
+	// Returning Handled=false delegates an unrestricted request to CPA.
 	MethodSchedulerPick = "scheduler.pick"
 
 	// MethodUsageHandle is the host->plugin call that delivers a finalized
@@ -43,7 +43,7 @@ const (
 const (
 	PluginID   = "cpa-key-policy"
 	PluginName = "cpa-key-policy"
-	Version    = "0.5.1"
+	Version    = "0.6.0"
 )
 
 type Envelope struct {
@@ -86,6 +86,7 @@ type ConfigField struct {
 }
 
 type Capabilities struct {
+	SchedulerAcrossPriorities     bool `json:"scheduler_across_priorities,omitempty"`
 	FrontendAuthProvider          bool `json:"frontend_auth_provider"`
 	FrontendAuthProviderExclusive bool `json:"frontend_auth_provider_exclusive,omitempty"`
 	ModelRouter                   bool `json:"model_router"`
@@ -100,17 +101,20 @@ type IdentifierResponse struct {
 }
 
 type FrontendAuthRequest struct {
-	Method  string      `json:"Method"`
-	Path    string      `json:"Path"`
-	Headers http.Header `json:"Headers"`
-	Query   url.Values  `json:"Query"`
-	Body    []byte      `json:"Body"`
+	DecodedBody []byte      `json:"DecodedBody,omitempty"`
+	Method      string      `json:"Method"`
+	Path        string      `json:"Path"`
+	Headers     http.Header `json:"Headers"`
+	Query       url.Values  `json:"Query"`
+	Body        []byte      `json:"Body"`
 }
 
 type FrontendAuthResponse struct {
-	Authenticated bool              `json:"Authenticated"`
-	Principal     string            `json:"Principal,omitempty"`
-	Metadata      map[string]string `json:"Metadata,omitempty"`
+	DenyStatusCode int               `json:"DenyStatusCode,omitempty"`
+	DenyMessage    string            `json:"DenyMessage,omitempty"`
+	Authenticated  bool              `json:"Authenticated"`
+	Principal      string            `json:"Principal,omitempty"`
+	Metadata       map[string]string `json:"Metadata,omitempty"`
 }
 
 type ModelRouteRequest struct {
@@ -161,6 +165,10 @@ type SchedulerAuthCandidate struct {
 }
 
 type SchedulerPickResponse struct {
+	Reject           bool   `json:"Reject,omitempty"`
+	RejectCode       string `json:"RejectCode,omitempty"`
+	RejectReason     string `json:"RejectReason,omitempty"`
+	RejectHTTPStatus int    `json:"RejectHTTPStatus,omitempty"`
 	// AuthID picks a specific candidate; leave empty and set Handled=false to
 	// defer to the host scheduler.
 	AuthID string `json:"AuthID,omitempty"`

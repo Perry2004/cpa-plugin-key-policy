@@ -1,7 +1,9 @@
 package plugin
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -159,4 +161,18 @@ func parseSchedulerWeight(value any) (int, bool) {
 		return maxSchedulerWeight, true
 	}
 	return int(weight), true
+}
+
+// Keep weighted counters shared only among identical authorized pools.
+func restrictedPool(group string, candidates []SchedulerAuthCandidate) string {
+	ids := make([]string, len(candidates))
+	for i, c := range candidates {
+		ids[i] = c.Provider + "\x00" + c.ID
+	}
+	sort.Strings(ids)
+	h := sha256.New()
+	for _, id := range ids {
+		fmt.Fprintf(h, "%d:%s", len(id), id)
+	}
+	return fmt.Sprintf("%s:%x", group, h.Sum(nil))
 }

@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/url"
 	"regexp"
@@ -140,4 +141,55 @@ func RewriteTopLevelModel(body []byte, model string) ([]byte, bool) {
 		return nil, false
 	}
 	return raw, true
+}
+
+// Scoped execution must identify one model. Nested tool arguments are not
+// request models. Gemini paths may include a registered compatibility prefix.
+func scopedRequestModel(path string, query url.Values, body []byte) (string, bool) {
+	var model string
+	accept := func(m string) bool {
+		m = strings.TrimSpace(m)
+		if m == "" || (model != "" && model != m) {
+			return false
+		}
+		model = m
+		return true
+	}
+	if _, tail, ok := strings.Cut(path, "/models/"); ok {
+		if i := strings.LastIndexByte(tail, ':'); i >= 0 && !accept(tail[:i]) {
+			return "", false
+		}
+	}
+	for _, m := range query["model"] {
+		if !accept(m) {
+			return "", false
+		}
+	}
+	if len(body) > 0 {
+		if !json.Valid(body) {
+			return "", false
+		}
+		d := json.NewDecoder(bytes.NewReader(body))
+		if tok, err := d.Token(); err != nil || tok != json.Delim('{') {
+			return "", false
+		}
+		for d.More() {
+			k, err := d.Token()
+			if err != nil {
+				return "", false
+			}
+			if k == "model" {
+				var m string
+				if d.Decode(&m) != nil || !accept(m) {
+					return "", false
+				}
+			} else {
+				var ignored json.RawMessage
+				if d.Decode(&ignored) != nil {
+					return "", false
+				}
+			}
+		}
+	}
+	return model, model != ""
 }

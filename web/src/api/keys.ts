@@ -1,6 +1,7 @@
 import { apiClient, pluginPath } from "./client";
 import type {
   KeyPublic,
+  ModelRule,
   KeyWriteRequest,
   CreateKeyResponse,
   RotateKeyResponse,
@@ -75,4 +76,11 @@ export function buildModelRules(
     out.push({ alias: target, provider, target_model: target });
   }
   return out;
+}
+
+// Preserve complete refs and price overrides when editing only key settings.
+// The legacy model reconciliation is only needed for a changed static selection.
+export function staticSelection(key: KeyPublic, models: ModelRule[]): Pick<KeyWriteRequest, "aliases" | "models"> {
+  if (JSON.stringify(key.models) === JSON.stringify(models)) return {};
+  return models.length ? { models } : { aliases: [], models: [] };
 }
