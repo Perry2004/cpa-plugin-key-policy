@@ -5,7 +5,10 @@ goos="${1:?goos is required}"
 goarch="${2:?goarch is required}"
 ext="${3:-}"
 
-if [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" == v* ]]; then
+if [[ "${GITHUB_EVENT_NAME:-}" == "push" ]]; then
+	base=$(awk -F '"' '/^[[:space:]]*Version[[:space:]]*=/ {print $2; exit}' internal/plugin/types.go)
+	version="${base:?missing plugin version}-pyz.${GITHUB_RUN_NUMBER}"
+elif [[ "${GITHUB_REF_TYPE:-}" == "tag" && "${GITHUB_REF_NAME:-}" == v* ]]; then
 	version="${GITHUB_REF_NAME#v}"
 else
 	version="0.0.0-dev"
