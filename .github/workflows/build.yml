@@ -7,6 +7,10 @@ on:
       - custom/cpa-key-policy
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.event_name == 'push' && 'custom-cpa-key-policy-release' || github.run_id }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
@@ -16,10 +20,18 @@ env:
 jobs:
   test:
     name: Test
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version
+        id: version
+        run: bash scripts/release-version.sh
 
       - name: Setup Go
         uses: actions/setup-go@v6
@@ -95,6 +107,8 @@ jobs:
         run: make web-build
 
       - name: Resolve release metadata
+        env:
+          VERSION: ${{ needs.test.outputs.version }}
         run: bash scripts/release-metadata.sh ${{ matrix.goos }} ${{ matrix.goarch }} ${{ matrix.ext }}
 
       - name: Build shared library
@@ -122,8 +136,6 @@ jobs:
   build-windows-arm64:
     name: Build windows/arm64
     needs: test
-    outputs:
-      version: ${{ steps.release_metadata.outputs.version }}
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -149,7 +161,8 @@ jobs:
         run: make web-build
 
       - name: Resolve release metadata
-        id: release_metadata
+        env:
+          VERSION: ${{ needs.test.outputs.version }}
         run: bash scripts/release-metadata.sh windows arm64 dll
 
       - name: Build Windows ARM64 shared library
@@ -181,13 +194,20 @@ jobs:
     name: Release
     if: github.event_name == 'push' && github.ref == 'refs/heads/custom/cpa-key-policy' && !github.event.deleted
     needs:
+      - test
       - build
       - build-windows-arm64
     runs-on: ubuntu-24.04
     steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: ${{ env.PLUGIN_ID }}_${{ needs.test.outputs.version }}_*.zip
           path: dist
           merge-multiple: true
 
@@ -195,17 +215,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: v${{ needs.build-windows-arm64.outputs.version }}
+          RELEASE_TAG: v${{ needs.test.outputs.version }}
         run: |
           set -euo pipefail
           sort dist/*.sha256 > dist/checksums.txt
           awk 'NF != 2 || $1 !~ /^[0-9a-fA-F]{64}$/ { print "invalid checksum line " NR ": " $0; bad=1 } END { exit bad }' dist/checksums.txt
-          if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${RELEASE_TAG}" dist/*.zip dist/checksums.txt --clobber --repo "${GITHUB_REPOSITORY}"
-          else
-            gh release create "${RELEASE_TAG}" dist/*.zip dist/checksums.txt \
-              --repo "${GITHUB_REPOSITORY}" \
-              --target "${GITHUB_SHA}" \
-              --title "${RELEASE_TAG}" \
-              --notes "Automated release for ${RELEASE_TAG}. See README for capabilities and configuration."
+          if git show-ref --verify --quiet "refs/tags/${RELEASE_TAG}"; then
+            if [[ "$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")" != "$GITHUB_SHA" ]]; then
+              echo "Tag $RELEASE_TAG belongs to another commit; rerun all jobs." >&2
+              exit 1
+            fi
+            if gh release view "$RELEASE_TAG" >/dev/null; then
+              exit 0
+            fi
           fi
+          gh release create "${RELEASE_TAG}" dist/*.zip dist/checksums.txt \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            --title "${RELEASE_TAG}" \
+            --notes "Automated release for ${RELEASE_TAG}. See README for capabilities and configuration."
