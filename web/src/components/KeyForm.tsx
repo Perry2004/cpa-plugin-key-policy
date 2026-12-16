@@ -20,9 +20,7 @@ export interface KeyFormValues {
   weekly_limit_tokens: number;
   daily_limit_usd: number;
   weekly_limit_usd: number;
-  // Per-key override for GET /v1/models. CPA cannot filter the model list per
-  // downstream key, so the only plugin-enforceable choice is binary: 403 (hide
-  // the list) or allow (client sees the full global list). Default false.
+  // Allow per-key model discovery without changing inference permissions.
   allow_models_endpoint?: boolean;
 }
 

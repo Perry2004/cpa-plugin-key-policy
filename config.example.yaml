@@ -1,4 +1,4 @@
-# Example CLIProxyAPI snippet for cpa-key-policy v0.6.0 (CPA 8.1.22).
+# Example CLIProxyAPI snippet for cpa-key-policy v0.6.0 (CPA 8.1.29).
 # Replace placeholders. Do not commit real secrets or production hosts.
 
 plugins:
@@ -28,7 +28,7 @@ plugins:
           #   - provider: antigravity
           #   - provider: codex
           #     auth_id: example.json
-          # The main /v1/models list is global when allowed, otherwise HTTP 403.
+          # Enable per-key /v1/models and /v1beta/models discovery.
           allow_models_endpoint: false
           # Explicit aliases take precedence. Either bind models directly…
           models:

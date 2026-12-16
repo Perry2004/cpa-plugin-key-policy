@@ -74,16 +74,8 @@ func extractModelFromPath(path string) string {
 
 func IsModelsEndpoint(path string) bool {
 	path = strings.TrimRight(strings.TrimSpace(path), "/")
-	switch {
-	case path == "/v1/models":
-		return true
-	case path == "/openai/v1/models":
-		return true
-	case strings.HasSuffix(path, "/v1/models"):
-		return true
-	default:
-		return false
-	}
+	return strings.HasSuffix(path, "/v1/models") || path == "/v1beta/models" ||
+		strings.HasPrefix(path, "/v1/models/") || strings.HasPrefix(path, "/v1beta/models/")
 }
 
 // IsImageVideoEndpoint reports whether path targets the OpenAI-compatible image

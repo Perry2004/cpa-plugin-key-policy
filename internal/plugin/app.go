@@ -161,7 +161,7 @@ func (a *App) authenticate(raw []byte) ([]byte, error) {
 		body = req.DecodedBody
 	}
 	decision := a.store.AuthenticateWithResolver(req.Method, req.Path, req.Headers, req.Query, body, a.resolve)
-	if decision.Known && !decision.Allowed {
+	if decision.Known && (!decision.Allowed || (decision.ModelList && !a.allowGeminiModelDetail(decision.KeyID, req.Path))) {
 		return OKEnvelope(FrontendAuthResponse{DenyStatusCode: 403, DenyMessage: "Request denied by key policy"})
 	}
 	if !decision.Known || !decision.Allowed {
@@ -252,6 +252,9 @@ func (a *App) interceptResponse(raw []byte) ([]byte, error) {
 	var req ResponseInterceptRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return nil, err
+	}
+	if req.Kind == "model_list" {
+		return OKEnvelope(a.filterModelList(req))
 	}
 	// NOTE: billing is NOT done here. The host only invokes
 	// response.intercept_after for non-streaming responses (the streaming path
@@ -526,7 +529,6 @@ func (a *App) managementRegistration() ManagementRegistrationResponse {
 	return ManagementRegistrationResponse{
 		Routes: []ManagementRoute{
 			{Method: http.MethodGet, Path: base + "/inventory", Description: "Redacted registered models per credential."},
-			{Method: http.MethodGet, Path: base + "/antigravity-models", Description: "Antigravity model discovery."},
 			{Method: http.MethodGet, Path: base + "/prices", Description: "Automatic LiteLLM model prices."},
 			{Method: http.MethodGet, Path: base + "/keys", Description: "List downstream CPA key policies."},
 			{Method: http.MethodPost, Path: base + "/keys", Description: "Create a downstream CPA key policy."},
@@ -573,8 +575,6 @@ func (a *App) handleManagement(raw []byte) ([]byte, error) {
 	switch {
 	case req.Method == http.MethodGet && path == base+"/inventory":
 		return OKEnvelope(a.inventoryResponse())
-	case req.Method == http.MethodGet && path == base+"/antigravity-models":
-		return OKEnvelope(a.antigravityModels())
 	case req.Method == http.MethodGet && path == base+"/prices":
 		var prices any = map[string]any{}
 		if catalog := a.store.PriceCatalog(); catalog != nil {

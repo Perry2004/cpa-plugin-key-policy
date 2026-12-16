@@ -78,7 +78,7 @@ export interface KeyPublic {
   weekly_limit_tokens?: number;
   daily_limit_usd: number;
   weekly_limit_usd: number;
-  // Per-key override for GET /v1/models (see KeyFormValues).
+  // Per-key model discovery (see KeyFormValues).
   allow_models_endpoint?: boolean;
   usage: UsageSummary;
   created_at?: string;

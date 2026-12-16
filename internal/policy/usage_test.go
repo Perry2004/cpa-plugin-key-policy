@@ -506,9 +506,7 @@ func TestTokenModeFreeAliasStillCounts(t *testing.T) {
 	}
 }
 
-// TestAllowModelsEndpointPerKey: a key with AllowModelsEndpoint=true may reach
-// GET /v1/models (allowed); a key with it false (default) is 401. We cannot
-// filter the list contents per key (CPA limitation), only hide/show it.
+// Discovery is opt-in per key; the response interceptor filters allowed lists.
 func TestAllowModelsEndpointPerKey(t *testing.T) {
 	// Distinct secrets per key so Authenticate resolves the intended config
 	// (sharing one hash makes map iteration order non-deterministic).

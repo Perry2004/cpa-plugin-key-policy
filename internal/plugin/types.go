@@ -177,6 +177,7 @@ type SchedulerPickResponse struct {
 }
 
 type ResponseInterceptRequest struct {
+	Kind            string         `json:"Kind"`
 	SourceFormat    string         `json:"SourceFormat"`
 	Model           string         `json:"Model"`
 	RequestedModel  string         `json:"RequestedModel"`

@@ -313,16 +313,13 @@ func (s *Store) AuthenticateWithResolver(method, path string, headers http.Heade
 		Known:     true,
 		KeyID:     key.ID,
 		Principal: key.ID,
-		ModelList: IsModelsEndpoint(path),
+		ModelList: strings.EqualFold(method, http.MethodGet) && IsModelsEndpoint(path),
 	}
 	if !key.Enabled {
 		decision.Reason = "key_disabled"
 		return decision
 	}
 	if decision.ModelList {
-		// Per-key override: a key with AllowModelsEndpoint=true may reach the
-		// global /v1/models list; otherwise it is denied. We still cannot filter the
-		// list contents per key (CPA limitation above), only hide/show it.
 		if key.AllowModelsEndpoint {
 			decision.Allowed = true
 			decision.Reason = "models_endpoint_allowed"

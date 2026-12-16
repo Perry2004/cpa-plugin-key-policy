@@ -20,7 +20,6 @@ Verified with CPA 8.1.22. Set a key’s `scopes` to a list of providers or crede
 Under the plugin management base path, use these endpoints.
 
 - `GET /inventory` returns credentials and registered models. Dynamic requests fail closed on unavailable inventory or ambiguous providers.
-- `GET /antigravity-models` builds a separate discovery list for the enabled Antigravity key. Effort variants hide their bare picker entry while the registered bare ID remains callable.
 - `PATCH /keys` takes the key `id` in the body. Omit `scopes` to keep current grants or send `[]` to clear them. Omit both `models` and `aliases` for a scope-only edit. Optionally send the original `revision` as `expected_revision`. Reload on HTTP 409.
 - `GET /keys/usage?id=…` marks active scoped history as `dynamic`. Unused dynamic grants have no usage row.
 
@@ -264,10 +263,11 @@ curl -X POST "$CPA/v0/management/plugins/cpa-key-policy/aliases" \
 | Non-stream chat response | Top-level `model` rewritten to alias |
 | Stream | Body not rewritten (v1) |
 
-### `/v1/models` on CPA main port
+### Native model discovery
 
-The per-key `allow_models_endpoint` flag permits the entire global list when enabled. Disabled keys and denied listings return HTTP 403.
+On CPA 8.1.29, `allow_models_endpoint` enables `GET /v1/models` and `GET /v1beta/models` and their detail routes. Disabled keys and keys with discovery off receive HTTP 403. Both lists preserve native rows granted by the key’s scopes. Explicit aliases take precedence over matching native names.
 
+`/v1/models` also lists configured aliases. CPA selects detail from this filtered list. Gemini detail reads the global registry directly, so `/v1beta/models` omits aliases and denies alias detail. Aliases remain callable for inference.
 
 ---
 
