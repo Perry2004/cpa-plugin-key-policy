@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
-	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -34,7 +33,7 @@ func dynamicCall[T any](t *testing.T, a *App, method string, input any) T {
 
 func fixtureInventory() []byte {
 	return []byte(`{"ok":true,"result":{"credentials":[
- {"id":"ABC","auth_index":"private-index","provider":"codex","models":["shared","fast","gpt-5-codex","unknown","gpt-image-2","codex-auto-review","gpt-image-3","tab_x","base","base-high","base-tiered","abc-image","gemini-nano-banana-3","gemini-4-neon-high"],"secret":"sensitive"},
+ {"id":"ABC","auth_index":"private-index","provider":"codex","models":["shared","fast","gpt-5-codex","unknown","gpt-image-2","base","base-high"],"secret":"sensitive"},
  {"id":"def","provider":"codex","models":["shared","gpt-5-codex","other"]},
  {"id":"alt","provider":"openai-compatible-router","models":["or/team/test","shared"]}
  ]}}`)
@@ -272,46 +271,17 @@ func TestDynamicUsageAndLimits(t *testing.T) {
 	}
 }
 
-func TestAntigravityDiscoveryAndInventory(t *testing.T) {
+func TestRedactedInventory(t *testing.T) {
 	a, _ := configureScopes(t, `[]`)
 	get := func(path string) ManagementResponse {
 		return dynamicCall[ManagementResponse](t, a, MethodManagementHandle, ManagementRequest{Method: "GET", Path: "/v0/management/plugins/cpa-key-policy/" + path})
-	}
-	if get("antigravity-models").StatusCode != 503 {
-		t.Fatal("missing policy")
-	}
-	if r := a.createKey([]byte(`{"id":"Antigravity","enabled":false,"scopes":[{"provider":"codex","auth_id":"ABC"}],"models":[{"alias":"gpt-image-2","provider":"codex","target_model":"gpt-image-2"},{"alias":"manual","provider":"codex","target_model":"upstream"}]}`)); r.StatusCode != 201 {
-		t.Fatal(string(r.Body))
-	}
-	if get("antigravity-models").StatusCode != 503 {
-		t.Fatal("disabled policy")
-	}
-	if r := a.patchKey([]byte(`{"id":"Antigravity","enabled":true}`)); r.StatusCode != 200 {
-		t.Fatal(string(r.Body))
-	}
-	r := get("antigravity-models")
-	var data struct {
-		Models []discoveryModel `json:"models"`
-	}
-	if err := json.Unmarshal(r.Body, &data); err != nil {
-		t.Fatal(err)
-	}
-	var names []string
-	for _, m := range data.Models {
-		if m.Limit != 500000 || !reflect.DeepEqual(m.Methods, []string{"generateContent", "streamGenerateContent"}) {
-			t.Fatal(m)
-		}
-		names = append(names, m.Name)
-	}
-	if !reflect.DeepEqual(names, []string{"models/gemini-4-neon-high", "models/base-high", "models/base-tiered", "models/fast", "models/gpt-5-codex", "models/gpt-image-2", "models/manual", "models/shared", "models/unknown"}) || data.Models[0].DisplayName != "Gemini 4 Neon (High)" {
-		t.Fatal(names)
 	}
 	body := get("inventory").Body
 	if bytes.Contains(body, []byte("private-index")) || bytes.Contains(body, []byte("sensitive")) || !bytes.Contains(body, []byte("model_count")) {
 		t.Fatal(string(body))
 	}
 	a.inventory.close()
-	if get("antigravity-models").StatusCode != 503 || !bytes.Contains(get("inventory").Body, []byte(`"host_inventory_available":false`)) {
+	if !bytes.Contains(get("inventory").Body, []byte(`"host_inventory_available":false`)) {
 		t.Fatal("host unavailable")
 	}
 }
@@ -478,25 +448,10 @@ func mustMarshal(v any) []byte {
 	return b
 }
 
-func TestScopedProtocolAndForks(t *testing.T) {
+func TestScopedProtocolAndUsage(t *testing.T) {
 	a, h := configureScopes(t, `[{"provider":"antigravity"}]`)
 	a.inventory.load = func() []byte {
-		return []byte(`{"ok":true,"result":{"credentials":[{"id":"a","provider":"antigravity","models":["gemini-4-neon","gemini-4-neon-high","gemini-4-neon-xhigh","gemini-4-carbon","gemini-4-carbon-high","gemini-4-hydrogen","gemini-4-hydrogen-xhigh","variant:free","m","M(high)"]}]}}`)
-	}
-	if r := a.createKey([]byte(`{"id":"Antigravity","enabled":true,"scopes":[{"provider":"antigravity"}]}`)); r.StatusCode != 201 {
-		t.Fatal(r.StatusCode)
-	}
-	r := a.antigravityModels()
-	var data struct{ Models []discoveryModel }
-	if json.Unmarshal(r.Body, &data) != nil || r.StatusCode != 200 || r.Headers.Get("Cache-Control") != "no-store" {
-		t.Fatal(r.StatusCode)
-	}
-	var names []string
-	for _, m := range data.Models {
-		names = append(names, m.Name)
-	}
-	if !reflect.DeepEqual(names, []string{"models/gemini-4-neon-high", "models/M(high)", "models/gemini-4-carbon-high", "models/gemini-4-hydrogen-xhigh", "models/gemini-4-neon-xhigh", "models/m", "models/variant:free"}) {
-		t.Fatal(names)
+		return []byte(`{"ok":true,"result":{"credentials":[{"id":"a","provider":"antigravity","models":["variant:free","m","M(high)"]}]}}`)
 	}
 	rows := []policy.AliasUsageEntry{{Alias: "m(high)"}}
 	a.annotateDynamicUsage(policy.KeyConfig{Enabled: true, Scopes: []policy.KeyScope{{Provider: "antigravity"}}}, rows)

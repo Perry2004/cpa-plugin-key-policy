@@ -18,7 +18,6 @@
 已在 CPA 8.1.22 上验证。密钥的 `scopes` 可包含提供商或指定凭证，例如 `[{"provider":"codex","auth_id":"example.json"}]`。省略 `auth_id` 将允许该提供商的所有当前和未来账号。凭证 ID 区分大小写。兼容通道建议使用清单中的完整名称。显式别名优先，只有显式目标支持 `group`。
 
 - 插件管理路径下的 `GET /inventory` 返回凭证及已注册模型。清单不可用或同名模型无法区分时，拒绝动态请求。
-- `GET /antigravity-models` 根据启用的 Antigravity 密钥生成独立列表。存在推理档位时隐藏基础名称，基础名称仍可调用。
 - `PATCH /keys` 在请求体中传入 `id`。省略 `scopes` 保留原值，传入空数组则清除动态权限。只修改权限时省略 `models` 和 `aliases`。可将读取到的 `revision` 作为 `expected_revision` 提交。版本过期时返回 409，请重新读取。
 - `GET /keys/usage?id=…` 仅为有活动记录的动态模型标记 `dynamic`。
 - 启用动态权限时，执行请求必须在鉴权阶段提供唯一的模型名，可来自顶层 JSON、查询参数或 Gemini 操作路径。非空请求体必须是 JSON 对象。暂不支持多部分表单。
@@ -26,12 +25,12 @@
 
 ## 它能干什么
 
-1. **发钥匙** — 批量创建下游 key，每把绑定可用模型 / 别名。  
-2. **做映射** — 客户端写 `model: fast`，插件转到例如 `codex` + `gpt-5.4-mini`。  
-3. **做限制** — 单 key 的 RPM、可选每日/每周美元额度，按 token 或按次计费。  
-4. **凭证分档 / 归类** — 请求可以钉死在 Codex free/team 等内置档，或你自定义的归类组，**不会串到别的凭证文件**。  
-5. **多目标别名** — 一个别名挂多个后端（优先 或 轮询）。  
-6. **网页管理** — 在 CPA 里管 key、全局别名、凭证归类。  
+1. **发钥匙** — 批量创建下游 key，每把绑定可用模型 / 别名。
+2. **做映射** — 客户端写 `model: fast`，插件转到例如 `codex` + `gpt-5.4-mini`。
+3. **做限制** — 单 key 的 RPM、可选每日/每周美元额度，按 token 或按次计费。
+4. **凭证分档 / 归类** — 请求可以钉死在 Codex free/team 等内置档，或你自定义的归类组，**不会串到别的凭证文件**。
+5. **多目标别名** — 一个别名挂多个后端（优先 或 轮询）。
+6. **网页管理** — 在 CPA 里管 key、全局别名、凭证归类。
 
 ---
 
@@ -44,7 +43,7 @@
 - 允许的 **模型** 和/或 **别名**
 - RPM
 - 每日 / 每周美元上限（可选）
-- 是否允许主端口访问 `/v1/models`（见下文）
+- 是否允许主端口访问 `/v1/models` 和 `/v1beta/models`（见下文）
 
 ### 别名（全局映射表）
 
@@ -184,15 +183,15 @@ VITE_CPA_BASE=http://127.0.0.1:8317 npm run dev
 
 路径为精确匹配。鉴权：CPA 管理 Bearer。
 
-**Key：** `GET/POST/PATCH/DELETE …/keys`，以及 `rotate` / `reset-rpm` / `usage` / `status`  
+**Key：** `GET/POST/PATCH/DELETE …/keys`，以及 `rotate` / `reset-rpm` / `usage` / `status`
 
-**别名：** `GET/POST/DELETE …/aliases`  
+**别名：** `GET/POST/DELETE …/aliases`
 
-**归类：**  
+**归类：**
 
-- `…/classify-rules`（含 reorder）  
-- `POST …/classify-preview` — 预览组 → 凭证 id（组名为规则裸名）  
-- `POST …/catalog` — 前端提交 auth-file + 模型列表，返回带 `classify:` 的选择器条目  
+- `…/classify-rules`（含 reorder）
+- `POST …/classify-preview` — 预览组 → 凭证 id（组名为规则裸名）
+- `POST …/catalog` — 前端提交 auth-file + 模型列表，返回带 `classify:` 的选择器条目
 
 创建 key（`plain_key` **只返回一次**）：
 
@@ -241,22 +240,24 @@ curl -X POST "$CPA/v0/management/plugins/cpa-key-policy/aliases" \
 | 非流式对话响应 | 顶层 `model` 改回别名 |
 | 流式 | v1 不改写 body |
 
-### 主端口的 `/v1/models`
+### 原生模型发现
 
-每把密钥的 `allow_models_endpoint` 控制主端口的完整全局列表。关闭时返回 403。
+在 CPA 8.1.29 上，`allow_models_endpoint` 控制每把密钥能否访问 `GET /v1/models` 和 `GET /v1beta/models` 及其详情接口。密钥停用或关闭模型发现时返回 HTTP 403。两个列表都保留授权范围内的原生模型信息，显式别名优先于同名原生模型。
+
+`/v1/models` 还会列出已配置的别名，CPA 从过滤后的列表中选取模型详情。Gemini 详情接口直接读取全局注册表，因此 `/v1beta/models` 不列出别名，也不允许查询别名详情。推理仍可使用别名。
 
 
 ---
 
 ## 上手清单
 
-1. 编译/安装 `.so` 到 CPA `plugins.dir`。  
-2. 启用 `plugins` 与 `cpa-key-policy`，配置 `state_file`。  
-3. 用管理密钥打开网页 UI。  
-4. （可选）配置**凭证归类**规则。  
-5. 建**别名**（多目标/定价）和/或给 key 勾选模型（含档位或「自定义 · …」）。  
-6. 创建 key，保存一次性 `plain_key`，发给客户。  
-7. 客户：OpenAI 兼容 base URL = CPA；`Bearer cpa_…`；`model` = 别名。  
+1. 编译/安装 `.so` 到 CPA `plugins.dir`。
+2. 启用 `plugins` 与 `cpa-key-policy`，配置 `state_file`。
+3. 用管理密钥打开网页 UI。
+4. （可选）配置**凭证归类**规则。
+5. 建**别名**（多目标/定价）和/或给 key 勾选模型（含档位或「自定义 · …」）。
+6. 创建 key，保存一次性 `plain_key`，发给客户。
+7. 客户：OpenAI 兼容 base URL = CPA；`Bearer cpa_…`；`model` = 别名。
 8. openai-compat 通道务必声明 models，否则会「无 auth」。
 
 ---
