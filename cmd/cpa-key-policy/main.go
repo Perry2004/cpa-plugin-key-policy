@@ -49,13 +49,15 @@ extern void cliproxyPluginShutdown(void);
 import "C"
 
 import (
+	"math"
 	"sync"
 	"unsafe"
 
 	"cpa-key-policy/internal/plugin"
 )
 
-const maxBuffer = 64 << 20
+// C.GoBytes takes a C.int length, so cap buffer copies at math.MaxInt32 to avoid overflow.
+const maxGoBytesLen = math.MaxInt32
 
 // Calls take an instance lease under mu. Unpublish before waiting so that
 // neither lifecycle nor application locks are held across host callbacks.
@@ -91,7 +93,7 @@ func modelsCallback(host *C.cliproxy_host_api) plugin.HostModels {
 			return nil
 		}
 		defer C.release_models(table, out)
-		if rc != 0 || out.len == 0 || out.len > maxBuffer {
+		if rc != 0 || out.len == 0 || out.len > maxGoBytesLen {
 			return nil
 		}
 		return C.GoBytes(out.ptr, C.int(out.len))
@@ -123,7 +125,7 @@ func cliproxyPluginCall(method *C.char, request *C.uint8_t, requestLen C.size_t,
 		writeResponse(response, plugin.ErrorEnvelope("invalid_method", "invalid method", 400))
 		return 1
 	}
-	if response == nil || requestLen > maxBuffer || (requestLen > 0 && request == nil) {
+	if response == nil || requestLen > maxGoBytesLen || (requestLen > 0 && request == nil) {
 		writeResponse(response, plugin.ErrorEnvelope("invalid_request", "invalid request buffer", 400))
 		return 1
 	}
